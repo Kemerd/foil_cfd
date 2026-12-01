@@ -8,6 +8,9 @@
  * FoilCFD - PolyForm Noncommercial 1.0.0 - see LICENSE
  *
  *   foilcfd_run <case.json> [--out <result.json>] [--quiet]
+ *   foilcfd_run --version       the library version and its short commit
+ *   foilcfd_run --build-info    the build stamp as one line of JSON
+ *                               (foilcfd_build_info(); needs no GPU)
  *
  * Exit codes: 0 the run finished; 1 the library refused or the flow
  * diverged (the result says why, ok = false); 2 usage or an invalid case.
@@ -973,6 +976,8 @@ int main(int argc, char** argv) {
         if (a == "--out" && i + 1 < argc) outPath = argv[++i];
         else if (a == "--quiet") quiet = true;
         else if (a == "--version") { std::printf("%s\n", foilcfd_version_string()); return 0; }
+        // The build stamp a host program records (commit, CUDA, architectures).
+        else if (a == "--build-info") { std::printf("%s\n", foilcfd_build_info()); return 0; }
         else if (!a.empty() && a[0] != '-' && casePath.empty()) casePath = a;
         else {
             std::fprintf(stderr, "usage: foilcfd_run <case.json> [--out <result.json>] [--quiet]\n");

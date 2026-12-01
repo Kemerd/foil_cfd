@@ -39,6 +39,10 @@
 
 #include <cuda_runtime.h>
 
+// The build stamp (commit, CUDA version, architectures): generated into the
+// build tree by the foilcfd_build_info target (CMakeLists.txt).
+#include "foilcfd_build_info.h"
+
 #include "geom/stl.h"
 #include "geom/voxelizer.h"
 #include "geom/voxelizer_stl.cuh"
@@ -1333,8 +1337,39 @@ extern "C" {
 
 FOILCFD_API std::uint32_t foilcfd_abi_version(void) { return FOILCFD_ABI_VERSION; }
 
+// ---------------------------------------------------------------------------
+// Version and build stamp. FOILCFD_BUILD_* come from foilcfd_build_info.h,
+// written at build time by cmake/foilcfd_build_info.cmake, which holds every
+// value to a plain token (no quote, no backslash), so the strings below are
+// valid JSON without escaping. Built once, on first use (thread-safe static
+// initialisation), and kept for the life of the process.
+// ---------------------------------------------------------------------------
+
+namespace {
+/// The library's own version, apart from the ABI number.
+constexpr const char* kLibraryVersion = "1.0";
+} // namespace
+
 FOILCFD_API const char* foilcfd_version_string(void) {
-    return "foilcfd 1.0 (abi 1)";
+    static const std::string text = [] {
+        // ---- the short commit is enough for a person; the full one is in
+        //      foilcfd_build_info() for the records
+        const std::string commit = FOILCFD_BUILD_COMMIT;
+        const std::string shortCommit = commit == "unknown" ? commit : commit.substr(0, 12);
+        return std::string("foilcfd ") + kLibraryVersion + " (abi " + std::to_string(FOILCFD_ABI_VERSION)
+             + ", commit " + shortCommit + (FOILCFD_BUILD_DIRTY ? "+dirty" : "") + ")";
+    }();
+    return text.c_str();
+}
+
+FOILCFD_API const char* foilcfd_build_info(void) {
+    static const std::string text = std::string("{\"foilcfd_build\":1,\"version\":\"") + kLibraryVersion
+        + "\",\"abi\":" + std::to_string(FOILCFD_ABI_VERSION)
+        + ",\"commit\":\"" + FOILCFD_BUILD_COMMIT
+        + "\",\"dirty\":" + (FOILCFD_BUILD_DIRTY ? "true" : "false")
+        + ",\"cuda\":\"" + FOILCFD_BUILD_CUDA
+        + "\",\"cuda_archs\":\"" + FOILCFD_BUILD_CUDA_ARCHS + "\"}";
+    return text.c_str();
 }
 
 FOILCFD_API const char* foilcfd_status_string(foilcfd_status status) {

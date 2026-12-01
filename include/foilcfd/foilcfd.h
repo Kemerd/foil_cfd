@@ -379,8 +379,31 @@ typedef struct foilcfd_info {
 /** @brief ABI version compiled into the library (== FOILCFD_ABI_VERSION). */
 FOILCFD_API uint32_t foilcfd_abi_version(void);
 
-/** @brief Human-readable library version, e.g. "foilcfd 1.0 (abi 1)". */
+/**
+ * @brief Human-readable library version with the commit it was built from,
+ *        e.g. "foilcfd 1.0 (abi 2, commit 765dc26)"; "+dirty" follows the
+ *        commit when tracked files differed from it. Never NULL.
+ */
 FOILCFD_API const char* foilcfd_version_string(void);
+
+/**
+ * @brief The build stamp as one line of JSON, for a host program's build
+ *        record, e.g.
+ *        {"foilcfd_build":1,"version":"1.0","abi":2,"commit":"<40 hex>",
+ *         "dirty":false,"cuda":"12.9.86","cuda_archs":"75,86,89,120"}
+ *
+ *  - "commit": git's HEAD when the library was built, or the
+ *    FOILCFD_BUILD_COMMIT cache value; "unknown" when neither was there.
+ *  - "dirty": true when tracked files differed from that commit.
+ *  - "cuda": the nvcc version it was compiled with (the CUDA runtime is
+ *    linked statically, so it is also the runtime's version).
+ *  - "cuda_archs": the architectures compiled in, comma separated ("native"
+ *    for a build for the build machine's card only).
+ *
+ * Static storage, never NULL. Touches no GPU, so it answers on a machine
+ * without one.
+ */
+FOILCFD_API const char* foilcfd_build_info(void);
 
 /** @brief Fixed English name of a status code. Never NULL. */
 FOILCFD_API const char* foilcfd_status_string(foilcfd_status status);

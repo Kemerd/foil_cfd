@@ -191,6 +191,32 @@ if(FOILCFD_BUILD_LIBRARY)
         CUDA_VISIBILITY_PRESET   hidden
         VISIBILITY_INLINES_HIDDEN ON)
 
+    # The build stamp: the commit (and whether tracked files differed from
+    # it), the CUDA toolkit and the architectures, read back through
+    # foilcfd_build_info() and `foilcfd_run --build-info`, so a shipped copy
+    # says what it was built from. The header is written at build time by
+    # cmake/foilcfd_build_info.cmake, only when its text changes.
+    find_package(Git QUIET)
+    set(FOILCFD_BUILD_COMMIT "" CACHE STRING
+        "Commit to stamp into the library instead of asking git (a source drop with no .git)")
+    set(FOILCFD_BUILD_INFO_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+    # A list on a custom command line would split into several arguments.
+    string(REPLACE ";" "," FOILCFD_STAMP_ARCHS "${CMAKE_CUDA_ARCHITECTURES}")
+    add_custom_target(foilcfd_build_info
+        COMMAND ${CMAKE_COMMAND}
+            "-DFOILCFD_SOURCE_DIR=${CMAKE_CURRENT_SOURCE_DIR}"
+            "-DFOILCFD_GIT=${GIT_EXECUTABLE}"
+            "-DFOILCFD_COMMIT_SET=${FOILCFD_BUILD_COMMIT}"
+            "-DFOILCFD_CUDA_VERSION=${CMAKE_CUDA_COMPILER_VERSION}"
+            "-DFOILCFD_CUDA_ARCHS=${FOILCFD_STAMP_ARCHS}"
+            "-DFOILCFD_OUT=${FOILCFD_BUILD_INFO_DIR}/foilcfd_build_info.h"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/foilcfd_build_info.cmake"
+        BYPRODUCTS "${FOILCFD_BUILD_INFO_DIR}/foilcfd_build_info.h"
+        COMMENT "FoilCFD build stamp"
+        VERBATIM)
+    add_dependencies(foilcfd_lib foilcfd_build_info)
+    target_include_directories(foilcfd_lib PRIVATE "${FOILCFD_BUILD_INFO_DIR}")
+
     # The batch runner: JSON case in, JSON result out (src/tools/).
     add_executable(foilcfd_run src/tools/foilcfd_run.cpp)
     target_link_libraries(foilcfd_run PRIVATE foilcfd_lib)
@@ -222,11 +248,17 @@ if(FOILCFD_BUILD_LIBRARY)
             INSTALL_RPATH "$ORIGIN")
     endforeach()
 
+    # Two install components. `runtime` is exactly what a host program ships:
+    # the runner and the library in bin/, the runner's RPATH rewritten to
+    # $ORIGIN alone (the build tree's own path never leaves this machine).
+    # `dev` adds the header and the Windows import library for a program
+    # that links the C ABI itself. A plain `cmake --install` installs both;
+    # `cmake --install <build> --component runtime` installs the first only.
     install(TARGETS foilcfd_lib foilcfd_run
-        RUNTIME DESTINATION bin
-        LIBRARY DESTINATION bin
-        ARCHIVE DESTINATION lib)
-    install(FILES include/foilcfd/foilcfd.h DESTINATION include/foilcfd)
+        RUNTIME DESTINATION bin COMPONENT runtime
+        LIBRARY DESTINATION bin COMPONENT runtime
+        ARCHIVE DESTINATION lib COMPONENT dev)
+    install(FILES include/foilcfd/foilcfd.h DESTINATION include/foilcfd COMPONENT dev)
 endif()
 
 # ---------------------------------------------------------------------------

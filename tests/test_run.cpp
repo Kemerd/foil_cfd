@@ -323,6 +323,41 @@ void testRefusals(const std::string& runner, const fs::path& dir) {
     }
 }
 
+// ===========================================================================
+// 4. The build stamp: `foilcfd_run --build-info` prints one JSON object that
+//    a host program records (Nihil's package does). No GPU is touched.
+// ===========================================================================
+void testBuildInfo(const std::string& runner, const fs::path& dir) {
+    std::printf("Build stamp\n");
+    const fs::path out = dir / "build_info.json";
+    // ---- the same quoting as runCase: cmd.exe wants the whole line quoted
+    //      once more, /bin/sh does not
+    std::string cmd = "\"\"" + runner + "\" --build-info > \"" + out.string() + "\"\"";
+#ifndef _WIN32
+    cmd = cmd.substr(1, cmd.size() - 2);
+#endif
+    int rc = std::system(cmd.c_str());
+#ifndef _WIN32
+    rc = (rc != -1 && WIFEXITED(rc)) ? WEXITSTATUS(rc) : -1;
+#endif
+    expect(rc == 0, "--build-info exits 0 (exit " + std::to_string(rc) + ")");
+    const Value v = readResult(out);
+    expect(numAt(v, {"foilcfd_build"}) == 1.0, "the stamp is schema 1");
+    expect(numAt(v, {"abi"}) >= 2.0, "the stamp names the library's ABI");
+    // ---- the commit is git's full hash, a FOILCFD_BUILD_COMMIT token, or
+    //      "unknown"; never empty
+    const Value* commit = v.find("commit");
+    expect(commit && commit->isString() && !commit->s.empty(), "the stamp names a commit");
+    const Value* dirty = v.find("dirty");
+    expect(dirty && dirty->isBool(), "the stamp says whether the checkout was dirty");
+    const Value* cuda = v.find("cuda");
+    const Value* archs = v.find("cuda_archs");
+    expect(cuda && cuda->isString() && archs && archs->isString() && !archs->s.empty(),
+           "the stamp names the CUDA version and the architectures");
+    if (commit && commit->isString() && cuda && cuda->isString() && archs && archs->isString())
+        std::printf("    (commit %s, CUDA %s, sm %s)\n", commit->s.c_str(), cuda->s.c_str(), archs->s.c_str());
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -342,6 +377,7 @@ int main(int argc, char** argv) {
     testDynamicSurface(runner, dir);
     testSchedules(runner, dir);
     testRefusals(runner, dir);
+    testBuildInfo(runner, dir);
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

@@ -70,6 +70,29 @@ machine only (faster development builds). The outputs land together in
 `foilcfd_run`, `test_capi`); point a host program at that folder.
 `cmake --install` copies the library, the runner and the header.
 
+To ship it inside another program, build the runner alone and install the
+`runtime` component, which holds the runner and the library and nothing else.
+On Linux the install also rewrites the runner's RPATH to `$ORIGIN`, so the
+build machine's folder names don't ship:
+
+```bash
+cmake --preset lib-linux
+cmake --build --preset lib-linux --target foilcfd_run
+cmake --install out/build/lib-linux --config Release --component runtime --prefix <dir>
+# <dir>/bin: foilcfd_run, libfoilcfd.so (Windows: foilcfd_run.exe, foilcfd.dll)
+```
+
+The `dev` component adds the header and the Windows import library. On
+Windows the library and the runner need the Microsoft C++ runtime
+(`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`); the host ships
+it beside them or relies on the installed redistributable.
+
+Every library build records a build stamp: the git commit (with `+dirty` when
+tracked files differ from it), the nvcc version and the CUDA architectures.
+`foilcfd_version_string()` gives the short form, and `foilcfd_build_info()`
+and `foilcfd_run --build-info` give one line of JSON. Neither touches the GPU.
+A source drop with no `.git` can pass `-DFOILCFD_BUILD_COMMIT=<hash>`.
+
 The three switches, all ON by default so a plain configure builds exactly what
 it always did plus the library:
 

@@ -127,6 +127,23 @@ static void test_abi(void) {
     foilcfd_status st;
     printf("ABI and errors\n");
     expect(foilcfd_abi_version() == FOILCFD_ABI_VERSION, "library ABI matches the header");
+    /* The build stamp: one JSON object with the schema key first, the ABI
+       number of this header, and a commit, a CUDA version and architectures
+       (their values are the build's; only the keys are held here). */
+    {
+        const char* info = foilcfd_build_info();
+        char abiKey[32];
+        snprintf(abiKey, sizeof abiKey, "\"abi\":%u,", (unsigned)FOILCFD_ABI_VERSION);
+        expect(info != NULL && strncmp(info, "{\"foilcfd_build\":1,", 19) == 0
+                   && info[strlen(info) - 1] == '}',
+               "the build stamp is one JSON object, schema 1");
+        expect(info != NULL && strstr(info, abiKey) != NULL, "the build stamp names this ABI");
+        expect(info != NULL && strstr(info, "\"commit\":\"") != NULL && strstr(info, "\"cuda\":\"") != NULL
+                   && strstr(info, "\"cuda_archs\":\"") != NULL,
+               "the build stamp carries the commit, the CUDA version and the architectures");
+        expect(strstr(foilcfd_version_string(), "commit ") != NULL, "the version names the commit");
+        printf("    (%s)\n", info ? info : "(null)");
+    }
     foilcfd_config_defaults(&cfg);
     cfg.nx = 2; /* below the 8-cell floor */
     st = foilcfd_create(&cfg, &sim);
