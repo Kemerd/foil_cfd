@@ -161,6 +161,7 @@ if(FOILCFD_BUILD_LIBRARY)
     add_library(foilcfd_lib SHARED
         src/lib/foilcfd_capi.cpp
         src/lib/body_kernels.cu
+        src/lib/rotor_models.cu   # actuator disk and line (the post-collision hook)
         src/geom/airfoil.cpp      # voxelizer.cpp -> vg.cpp -> surface frames
         src/geom/stl.cpp
         src/geom/vg.cpp           # voxelizer.cpp's deriveVGPatchBoxFine

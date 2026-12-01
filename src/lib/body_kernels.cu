@@ -474,6 +474,81 @@ __global__ void gatherSolidKernel(const std::uint8_t* __restrict__ flags,
     dst[i] = (flags[c] == kSolid) ? 1.0f + static_cast<float>(ownerMap[c]) : 0.0f;
 }
 
+// ===========================================================================
+// Block means for downsampled field reads: one thread per block, a plain
+// loop over its cells (blocks are small; the read happens a few hundred
+// times per run at most).
+// ===========================================================================
+__global__ void blockMeansKernel(const float* __restrict__ u, const float* __restrict__ v,
+                                 const float* __restrict__ w, const float* __restrict__ rho,
+                                 const std::uint8_t* __restrict__ flags, GridDims dims, int block,
+                                 GridDims out, float* __restrict__ dst) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long nOut = cellsOf(out);
+    if (i >= nOut) return;
+    // Block coordinates of this thread.
+    const long long outXY = static_cast<long long>(out.nx) * out.ny;
+    const int bz = static_cast<int>(i / outXY);
+    const long long rem = i - static_cast<long long>(bz) * outXY;
+    const int by = static_cast<int>(rem / out.nx);
+    const int bx = static_cast<int>(rem - static_cast<long long>(by) * out.nx);
+    // Sum over the block's plain fluid cells (double: a 64^3 block is 262144
+    // cells, more than float's 24 bits keep exact).
+    double su = 0.0, sv = 0.0, sw = 0.0, sr = 0.0;
+    int n = 0;
+    const long long nx = dims.nx, nxny = static_cast<long long>(dims.nx) * dims.ny;
+    for (int z = bz * block; z < (bz + 1) * block; ++z)
+        for (int y = by * block; y < (by + 1) * block; ++y)
+            for (int x = bx * block; x < (bx + 1) * block; ++x) {
+                const long long c = x + nx * y + nxny * z;
+                if (flags[c] != kFluid) continue;
+                su += u[c];
+                sv += v[c];
+                sw += w[c];
+                sr += rho[c];
+                ++n;
+            }
+    const double inv = n > 0 ? 1.0 / static_cast<double>(n) : 0.0;
+    dst[i] = static_cast<float>(su * inv);
+    dst[nOut + i] = static_cast<float>(sv * inv);
+    dst[2 * nOut + i] = static_cast<float>(sw * inv);
+    dst[3 * nOut + i] = static_cast<float>(sr * inv);
+    dst[4 * nOut + i] = static_cast<float>(n);
+}
+
+/// @brief splitmix64 finalizer (Steele, Lea & Flood 2014): a cheap, well
+/// mixing 64-bit hash step.
+__device__ __forceinline__ unsigned long long mix64(unsigned long long x) {
+    x += 0x9E3779B97F4A7C15ULL;
+    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+    return x ^ (x >> 31);
+}
+
+__global__ void stateFingerprintKernel(const FPop* __restrict__ f,
+                                       const std::uint8_t* __restrict__ flagsPad, GridDims dims,
+                                       unsigned long long* __restrict__ out) {
+    const long long cell = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long ncells = cellsOf(dims);
+    unsigned long long h = 0ULL;
+    if (cell < ncells) {
+        const long long nxny = static_cast<long long>(dims.nx) * dims.ny;
+        const long long ncellsPad = nxny * (static_cast<long long>(dims.nz) + 2);
+        const long long pc = cell + nxny;
+        // The cell's position and flag seed its hash, so equal populations
+        // in two different cells never cancel in the sum.
+        h = mix64(static_cast<unsigned long long>(cell) * 0x100ULL + flagsPad[pc]);
+        for (int q = 0; q < kQ; ++q) {
+            const float fq = load_f(f, static_cast<long long>(q) * ncellsPad + pc);
+            h = mix64(h ^ static_cast<unsigned long long>(__float_as_uint(fq)));
+        }
+    }
+    // Warp sum, then one atomic per warp (addition modulo 2^64 commutes:
+    // the total is independent of scheduling).
+    for (int off = 16; off > 0; off >>= 1) h += __shfl_down_sync(0xffffffffu, h, off);
+    if ((threadIdx.x & 31) == 0 && h != 0ULL) atomicAdd(out, h);
+}
+
 } // namespace
 
 // ===========================================================================
@@ -569,6 +644,31 @@ cudaError_t launchGatherSolid(const std::uint8_t* flags,
     if (!flags || !ownerMap || !dst || !box.valid()) return cudaErrorInvalidValue;
     gatherSolidKernel<<<blocksFor(box.cells()), kBlock, 0, stream>>>(
         flags, ownerMap, dims, box, dst);
+    return cudaGetLastError();
+}
+
+cudaError_t launchBlockMeans(const float* u, const float* v, const float* w,
+                             const float* rho, const std::uint8_t* flags,
+                             GridDims dims, int block, GridDims out, float* dst,
+                             cudaStream_t stream) {
+    if (!u || !v || !w || !rho || !flags || !dst || block < 1 || out.cellCount() <= 0
+        || static_cast<long long>(out.nx) * block > dims.nx
+        || static_cast<long long>(out.ny) * block > dims.ny
+        || static_cast<long long>(out.nz) * block > dims.nz)
+        return cudaErrorInvalidValue;
+    blockMeansKernel<<<blocksFor(out.cellCount()), kBlock, 0, stream>>>(
+        u, v, w, rho, flags, dims, block, out, dst);
+    return cudaGetLastError();
+}
+
+cudaError_t launchStateFingerprint(DeviceLatticeView lattice,
+                                   unsigned long long* out, cudaStream_t stream) {
+    if (!lattice.f || !lattice.flags || !out || lattice.dims.cellCount() <= 0)
+        return cudaErrorInvalidValue;
+    if (auto err = cudaMemsetAsync(out, 0, sizeof(unsigned long long), stream); err != cudaSuccess)
+        return err;
+    stateFingerprintKernel<<<blocksFor(lattice.dims.cellCount()), kBlock, 0, stream>>>(
+        lattice.f, lattice.flags, lattice.dims, out);
     return cudaGetLastError();
 }
 

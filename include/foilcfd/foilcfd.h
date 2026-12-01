@@ -186,6 +186,53 @@
  *  torque_nm = M . a about the rotor point (the aerodynamic moment along a;
  *  it opposes the spin, so it is negative for positive omega), and
  *  shaft_power_w = -torque_nm * omega (what the motor must deliver).
+ *
+ * ==========================================================================
+ *  Rotor models: actuator disk and actuator line (ABI 3)
+ * ==========================================================================
+ *  A rotor can also be a model instead of geometry: foilcfd_add_actuator_disk
+ *  and foilcfd_add_actuator_line add a body with no triangles whose blades
+ *  act on the air as a body force. Both apply their force after each step's
+ *  collision by the exact difference method (Kupershtokh, Medvedev & Karpov
+ *  2009, Comput. Math. Appl. 58, 965) on a sparse list of cells, in their
+ *  own kernels: the stream-collide is not touched, and a simulation with no
+ *  rotor model runs exactly as before (no extra launch, bit-identical
+ *  populations).
+ *   - Disk: the loading is given, per unit radius, as thrust dT/dr and
+ *     torque dQ/dr (a blade-element momentum code supplies it). It is
+ *     spread over an annulus about two cells thick along the axis (a
+ *     raised-cosine profile, thickness_cells wide at half height) and
+ *     normalized so the cells carry exactly the table's integrated thrust
+ *     and torque. The air gets -T along the axis and the torque in the
+ *     sense of the spin; the disk reports the reaction: thrust_n = T,
+ *     torque_nm = -Q sign(omega), shaft_power_w = Q |omega|, all times the
+ *     startup ramp. Its loading is one operating point, so its speed
+ *     cannot change after the build.
+ *   - Line: blades x points along each blade (about one point per cell, at
+ *     segment centres between the first and last section). Every
+ *     update_every steps each point samples the air (trilinear), forms the
+ *     inflow angle against its own motion, takes lift and drag from its
+ *     polar and pushes the reaction into the air through a Gaussian of
+ *     width epsilon (Sorensen & Shen 2002, J. Fluids Eng. 124, 393; 2 cells
+ *     by default, Troldborg 2009, Jha et al. 2014), at the blades' angle of
+ *     every step. Optional tip correction of Shen et al. (2005, Wind Energy
+ *     8, 457). Polar: Cl = cl_alpha (alpha - alpha0) within +-cl_max and
+ *     Cd = cd0 + k Cl^2 up to stall, Viterna & Corrigan (1982) past it with
+ *     Cd_max = 1.11 + 0.018 AR (AR = blade span / mean chord, 2.01 past AR
+ *     50), mirrored about zero lift for negative angles. Reported loads are
+ *     the sum of the point forces of the latest update.
+ *  The time step of a modelled rotor: a disk adds its ideal far-wake speed
+ *  (V + 2 v_i, momentum theory with V the inflow speed) to the speeds the
+ *  reference speed is the fastest of; a line adds 0.3 of its tip speed
+ *  (|omega| R), which keeps the tip under a third of a cell per
+ *  step at the default lattice speed and a slipstream of up to 0.3 of the
+ *  tip speed at the lattice speed. Give reference_speed_ms for more margin.
+ *  Limits: the model's cells must be in the grid (cells outside are left
+ *  out and the reported load is what the grid carries); a modelled rotor
+ *  has no surface loads (foilcfd_get_triangles and
+ *  foilcfd_get_surface_forces refuse it); field reads show the first moment
+ *  sum(c f) / rho, which inside the forced cells is half a step's force
+ *  short of the method's physical velocity.
  */
 #ifndef FOILCFD_FOILCFD_H
 #define FOILCFD_FOILCFD_H
@@ -215,7 +262,7 @@ extern "C" {
  *        layout or a function signature. Compare it with foilcfd_abi_version()
  *        at load time and refuse a mismatch.
  */
-#define FOILCFD_ABI_VERSION 2u
+#define FOILCFD_ABI_VERSION 3u
 
 /** @brief Opaque simulation handle. */
 typedef struct foilcfd_sim foilcfd_sim;
@@ -370,7 +417,82 @@ typedef struct foilcfd_info {
     double   wall_yplus_max;     /**< Largest such y+, last update. */
     int32_t  wall_model_active;  /**< Cells with attached flow at the last update
                                       (the rest run plain bounce-back). */
+    /* ---- ABI 3. A caller built against ABI 2 passes the ABI 2 size
+       (offsetof(foilcfd_info, rotor_model_cells)) and gets the fields
+       above only. ---- */
+    int64_t  rotor_model_cells;  /**< Cells the rotor models force (disk cells
+                                      plus line annulus cells). */
+    int32_t  rotor_models;       /**< Actuator disks and lines added. */
+    int32_t  reserved_abi3;      /**< 0. */
 } foilcfd_info;
+
+/**
+ * @brief Section polar of an actuator line (all angles in degrees).
+ *        Cl = cl_alpha_per_rad (alpha - alpha0) held within +-cl_max and
+ *        Cd = cd0 + k Cl^2 while |alpha - alpha0| <= alpha_stall_deg -
+ *        alpha0_deg; Viterna & Corrigan past stall (see "Rotor models").
+ */
+typedef struct foilcfd_polar {
+    double cl_alpha_per_rad; /**< Lift slope [1/rad], 0 < . <= 20 (thin airfoil: 2 pi). */
+    double alpha0_deg;       /**< Zero-lift angle [deg], -30 .. 30. */
+    double cd0;              /**< Drag at zero lift, 0 .. 2. */
+    double k;                /**< Drag rise per Cl^2, 0 .. 10. */
+    double alpha_stall_deg;  /**< Positive stall angle [deg], above alpha0_deg, up to 60. */
+    double cl_max;           /**< Largest |Cl| before stall, 0 < . <= 5. */
+} foilcfd_polar;
+
+/** @brief An actuator disk (foilcfd_add_actuator_disk). */
+typedef struct foilcfd_actuator_disk {
+    uint32_t      struct_size;     /**< sizeof(foilcfd_actuator_disk). */
+    double        axis[3];         /**< Thrust direction, world (any length > 0): the
+                                        disk pushes the air toward -axis. */
+    double        point_m[3];      /**< Disk centre, world [m]. */
+    double        omega_rads;      /**< Spin about axis, right-handed [rad/s], != 0:
+                                        sets the swirl's sense and the power. */
+    double        hub_radius_m;    /**< Inner radius [m], >= 0. */
+    double        tip_radius_m;    /**< Outer radius [m], > hub_radius_m. */
+    const double* radial;          /**< radial_rows rows of 3 doubles: r_m,
+                                        dT_dr_npm (thrust per metre of radius,
+                                        along +axis on the disk), dQ_dr_nmpm (the
+                                        torque per metre the disk absorbs from its
+                                        shaft); copied at the call. r strictly
+                                        increasing within [hub, tip]; read
+                                        piecewise-linearly, held flat to hub and
+                                        tip. */
+    int32_t       radial_rows;     /**< 1 .. 10000. */
+    double        thickness_cells; /**< Axial thickness at half height [cells];
+                                        0 = 2. 1 .. 8. */
+} foilcfd_actuator_disk;
+
+/** @brief An actuator line rotor (foilcfd_add_actuator_line). */
+typedef struct foilcfd_actuator_line {
+    uint32_t             struct_size;     /**< sizeof(foilcfd_actuator_line). */
+    double               axis[3];         /**< Rotor axis, world (any length > 0); the
+                                               blades are built to thrust along it. */
+    double               point_m[3];      /**< Hub centre, world [m]. */
+    double               omega_rads;      /**< Build speed, right-handed about axis
+                                               [rad/s], != 0: its sign is the sense the
+                                               blades are built to turn, its size the
+                                               cap of foilcfd_set_rotor_speed. */
+    int32_t              blades;          /**< 1 .. 16. */
+    const double*        sections;        /**< section_rows rows of 3 doubles: r_m,
+                                               chord_m, twist_deg (from the rotation
+                                               plane, positive pitching the leading
+                                               edge toward +axis); copied at the
+                                               call. r strictly increasing, >= 0; the
+                                               blade spans the first to the last row. */
+    int32_t              section_rows;    /**< 2 .. 1000. */
+    const foilcfd_polar* polars;          /**< 1 polar for every section, or one per
+                                               section row (read linearly between). */
+    int32_t              polar_count;     /**< 1 or section_rows. */
+    double               epsilon_cells;   /**< Gaussian width [cells]; 0 = 2. 1 .. 8. */
+    int32_t              tip_correction;  /**< Non-zero: Shen et al. (2005) tip factor. */
+    int32_t              update_every;    /**< Steps between force updates; 0 = 1
+                                               (every step). 1 .. 1000. The spread
+                                               follows the blades every step. */
+    int32_t              points_per_blade;/**< 0 = one per cell of blade span (at
+                                               least 8); else 2 .. 512. */
+} foilcfd_actuator_line;
 
 /* ------------------------------------------------------------------------ */
 /* Versioning and errors                                                    */
@@ -518,7 +640,11 @@ FOILCFD_API foilcfd_status foilcfd_get_body_info(foilcfd_sim* sim, int32_t body,
                                                  foilcfd_body_info* out);
 
 /** @brief Thrust, torque and power of a rotor body (the same two-step mean
- *         as foilcfd_get_loads; omega and angle are the current ones). */
+ *         as foilcfd_get_loads; omega and angle are the current ones). An
+ *         actuator disk or line (ABI 3) answers too: its thrust and torque
+ *         are the reaction of the force it put into the air on the last
+ *         step (a line: the point forces of its latest update), and its
+ *         revoxelization fields are 0. */
 FOILCFD_API foilcfd_status foilcfd_get_rotor_loads(foilcfd_sim* sim, int32_t body,
                                                    foilcfd_rotor_loads* out);
 
@@ -566,7 +692,9 @@ FOILCFD_API foilcfd_status foilcfd_set_inflow_speed(foilcfd_sim* sim, double spe
  *        not exceed the |omega| given to foilcfd_set_rotor before the build
  *        (it set the time step and the re-voxelization period); the sign may
  *        change. A pitch or yaw schedule of a whole body is a rotor whose
- *        omega follows the schedule's slope.
+ *        omega follows the schedule's slope. An actuator line takes it the
+ *        same way (its blades keep the sense they were built for, so a
+ *        reversed spin meets them from behind); an actuator disk refuses it.
  */
 FOILCFD_API foilcfd_status foilcfd_set_rotor_speed(foilcfd_sim* sim, int32_t body,
                                                    double omega_rads);
@@ -608,6 +736,65 @@ FOILCFD_API foilcfd_status foilcfd_get_triangles(foilcfd_sim* sim, int32_t body,
 FOILCFD_API foilcfd_status foilcfd_get_surface_forces(foilcfd_sim* sim, int32_t body,
                                                       double* out, size_t out_count,
                                                       int64_t* unmapped_links);
+
+/* ------------------------------------------------------------------------ */
+/* Rotor models (ABI 3; see "Rotor models" above)                           */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * @brief Add an actuator disk as a new body (no geometry). Before the first
+ *        step. foilcfd_get_loads reports the reaction on the disk (moment
+ *        about the disk centre unless foilcfd_set_moment_reference moves
+ *        it), foilcfd_get_rotor_loads its thrust, torque and power.
+ * @param out_body Receives the body index; may be NULL.
+ */
+FOILCFD_API foilcfd_status foilcfd_add_actuator_disk(foilcfd_sim* sim,
+                                                     const foilcfd_actuator_disk* disk,
+                                                     int32_t* out_body);
+
+/**
+ * @brief Add an actuator line rotor as a new body (no geometry). Before the
+ *        first step. Its speed may follow foilcfd_set_rotor_speed after the
+ *        build, as a resolved rotor's does.
+ * @param out_body Receives the body index; may be NULL.
+ */
+FOILCFD_API foilcfd_status foilcfd_add_actuator_line(foilcfd_sim* sim,
+                                                     const foilcfd_actuator_line* line,
+                                                     int32_t* out_body);
+
+/* ------------------------------------------------------------------------ */
+/* Downsampled fields and a state fingerprint (ABI 3)                       */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * @brief Block means of a field over the whole grid: block (i, j, k) covers
+ *        cells [i*b, (i+1)*b) x [j*b, (j+1)*b) x [k*b, (k+1)*b), and only
+ *        plain fluid cells count (bodies, the ground and the domain's
+ *        boundary layers do not). The block grid is floor(n / b) per axis.
+ *        x fastest, then y, then z; a block with no fluid cell is NaN.
+ *        Computed on the device, so only the small result crosses the bus
+ *        (docs/FIELD_FRAMES.md is the file foilcfd_run writes from it).
+ * @param field     FOILCFD_FIELD_VELOCITY (3 floats per block: the mean
+ *                  velocity [m/s], tunnel frame) or FOILCFD_FIELD_PRESSURE
+ *                  (1 float: the mean gauge pressure [Pa]).
+ * @param block     Cells per block edge, 1 .. 64, at most the smallest
+ *                  grid dimension.
+ * @param out       Buffer of at least out_count floats.
+ * @param out_count Floats available (blocks * 3 for velocity, blocks otherwise).
+ * @param out_dims  Optional: receives the block grid {nx, ny, nz}.
+ */
+FOILCFD_API foilcfd_status foilcfd_read_field_blocks(foilcfd_sim* sim, foilcfd_field field,
+                                                     int32_t block, float* out,
+                                                     size_t out_count, int32_t out_dims[3]);
+
+/**
+ * @brief A 64-bit fingerprint of the solver state: every population of
+ *        every real cell (bit patterns) and every cell flag, combined
+ *        order-independently on the device. Two runs with equal fingerprints
+ *        hold the same bits; it is the check that a feature switched off
+ *        changes nothing. After the build.
+ */
+FOILCFD_API foilcfd_status foilcfd_state_fingerprint(foilcfd_sim* sim, uint64_t* out);
 
 #ifdef __cplusplus
 } /* extern "C" */

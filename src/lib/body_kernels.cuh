@@ -177,5 +177,29 @@ cudaError_t launchGatherSolid(const std::uint8_t* flags,
                               const std::uint8_t* ownerMap, GridDims dims,
                               CellBox box, float* dst, cudaStream_t stream);
 
+/// @brief Block means of the macroscopic fields over plain fluid cells
+/// (foilcfd_read_field_blocks). Block (i, j, k) covers cells
+/// [i b, (i+1) b) x [j b, (j+1) b) x [k b, (k+1) b); the block grid is
+/// @p out (floor(n / b) per axis). One thread per block writes five planar
+/// arrays of out.cellCount() floats into @p dst: mean u, v, w, mean rho
+/// (lattice units) and the fluid-cell count (as a float; 0 = no fluid).
+/// @param u,v,w,rho Unpadded macroscopic arrays (LBMSolver::velocityField,
+///                  deviceRho).
+/// @param flags     Unpadded flag field (cellCount() bytes).
+/// @param block     Cells per block edge (>= 1).
+cudaError_t launchBlockMeans(const float* u, const float* v, const float* w,
+                             const float* rho, const std::uint8_t* flags,
+                             GridDims dims, int block, GridDims out, float* dst,
+                             cudaStream_t stream);
+
+/// @brief Order-independent 64-bit fingerprint of a lattice buffer: every
+/// real cell's flag byte and the bit patterns of its kQ populations are
+/// mixed per cell (splitmix64), and the per-cell hashes are summed modulo
+/// 2^64, so the result does not depend on the order threads finish in.
+/// @param lattice Buffer to hash (padded view).
+/// @param out     Device accumulator (one value), zeroed here.
+cudaError_t launchStateFingerprint(DeviceLatticeView lattice,
+                                   unsigned long long* out, cudaStream_t stream);
+
 } // namespace lib
 } // namespace foilcfd

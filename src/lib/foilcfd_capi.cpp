@@ -20,6 +20,12 @@
  * Each step batch then refreshes the wall velocity while the startup ramp
  * runs, advances the solver, advances rotor angles, and re-voxelizes rotors
  * on their period through LBMSolver::replaceFlagsOnDevice.
+ *
+ * Rotor models (actuator disks and lines, ABI 3) are bodies without
+ * geometry. At the build their cell lists are made from the initial flags
+ * and a post-collision hook is installed on the solver; every step the hook
+ * adds their force to the freshly collided populations (rotor_models.cuh).
+ * Without a rotor model no hook is installed and stepping is unchanged.
  */
 #include "foilcfd/foilcfd.h"
 
@@ -27,9 +33,11 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
+#include <limits>
 #include <memory>
 #include <new>
 #include <stdexcept>
@@ -47,6 +55,7 @@
 #include "geom/voxelizer.h"
 #include "geom/voxelizer_stl.cuh"
 #include "lib/body_kernels.cuh"
+#include "lib/rotor_models.cuh"
 #include "sim/lbm_solver.h"
 #include "sim/lbm_wallmodel.cuh"
 #include "sim/units.h"
@@ -135,8 +144,14 @@ M3 axisAngle(const V3& unitAxis, double angle) {
 // Scene objects.
 // ===========================================================================
 
-/// @brief One STL body: its world-frame triangles, its role, and what the
-/// build made of it on the device.
+/// Kinds of rotor model a body can be (Body::model).
+constexpr int kModelNone = 0; ///< An STL body (still, rotor or scheduled).
+constexpr int kModelDisk = 1; ///< Actuator disk (foilcfd_add_actuator_disk).
+constexpr int kModelLine = 2; ///< Actuator line (foilcfd_add_actuator_line).
+
+/// @brief One body: an STL body with its world-frame triangles and its role,
+/// or a rotor model without geometry, and what the build made of it on the
+/// device.
 struct Body {
     std::string        name;
     std::vector<float> world;      ///< 9 floats per triangle, world frame [m].
@@ -178,6 +193,37 @@ struct Body {
     bool   surfaceArmed = false;     ///< Sampled at the end of every foilcfd_step.
     std::int64_t surfaceStep = -1;   ///< Step the pair in dTriForce(Pre) belongs to.
     lib::TriGridView grid;           ///< Device view (tris = dTris).
+
+    // ---- rotor model (kModelDisk / kModelLine): inputs -------------------
+    // A model body has no triangles; axisW, pointW and omega above hold its
+    // axis, centre and speed, and rotor stays false (nothing is voxelized).
+    int    model = kModelNone;       ///< kModelNone, kModelDisk or kModelLine.
+    double hubM = 0.0;               ///< Disk: inner radius [m]. Line: first section r.
+    double tipM = 0.0;               ///< Disk: outer radius [m]. Line: last section r.
+    double thickCells = 2.0;         ///< Disk: thickness at half height [cells].
+    std::vector<double> radial;      ///< Disk: rows r_m, dT/dr [N/m], dQ/dr [N m/m].
+    int    blades = 0;               ///< Line: blade count.
+    std::vector<double> sections;    ///< Line: rows r_m, chord_m, twist_deg.
+    std::vector<foilcfd_polar> polars; ///< Line: 1, or one per section row.
+    double epsCells = 2.0;           ///< Line: Gaussian width [cells].
+    bool   tipCorrection = false;    ///< Line: Shen et al. (2005) tip factor.
+    int    updateEvery = 1;          ///< Line: steps between force updates.
+    int    pointsPerBlade = 0;       ///< Line: 0 = automatic.
+    double spin = 1.0;               ///< Line: the sense the blades are built to turn.
+
+    // ---- rotor model: build products ---------------------------------------
+    long long* dModelCells = nullptr; ///< Forced cells (disk) or annulus cells (line).
+    int    modelCellCount = 0;
+    float* dDiskF[3] = {nullptr, nullptr, nullptr}; ///< Disk: force on the air per cell.
+    double diskReact[6] = {0, 0, 0, 0, 0, 0}; ///< Disk: reaction force and moment about
+                                              ///< the slot reference at full load [lattice].
+    lib::AlPoint* dAlPoints = nullptr; ///< Line: points of one blade (device).
+    std::vector<lib::AlPoint> hAlPoints; ///< Line: the same, host copy.
+    float2* dAlForce[2] = {nullptr, nullptr}; ///< Line: point forces, double-buffered.
+    int    alCur = 0;                ///< Line: buffer holding the latest forces.
+    lib::AlGeometry alGeo;           ///< Line: layout (lattice, tunnel frame).
+    double alAngleAtUpdate = 0.0;    ///< Line: blade angle of the latest forces [rad].
+    std::int64_t alSince = 0;        ///< Line: steps since the latest update.
 };
 
 /// Steps between wall-model updates once the ramp is over. The app updates
@@ -322,6 +368,11 @@ struct foilcfd_sim {
     std::int64_t sinceRevox = 0;
     double mlups = 0.0;
 
+    // ---- rotor models ----
+    int    modelCount = 0;               ///< Actuator disks and lines added.
+    std::vector<float> hRefs;            ///< Moment points per slot [cells] (host copy of dRefs).
+    unsigned long long* dFingerprint = nullptr; ///< foilcfd_state_fingerprint scratch.
+
     // ---- load cache ----
     std::vector<double> hLoads;
     std::int64_t loadsStep = -1;
@@ -343,7 +394,14 @@ struct foilcfd_sim {
             cudaFree(b.dMiss); b.dMiss = nullptr;
             b.surfaceArmed = false;
             b.grid = lib::TriGridView{};
+            // Rotor-model buffers (none for an STL body).
+            cudaFree(b.dModelCells); b.dModelCells = nullptr;
+            b.modelCellCount = 0;
+            for (auto& p : b.dDiskF) { cudaFree(p); p = nullptr; }
+            cudaFree(b.dAlPoints); b.dAlPoints = nullptr;
+            for (auto& p : b.dAlForce) { cudaFree(p); p = nullptr; }
         }
+        cudaFree(dFingerprint); dFingerprint = nullptr;
         cudaFree(dLoadsPre); dLoadsPre = nullptr;
         for (std::uint8_t** p : {&dFlags, &dOwner, &dBaseFlags, &dBaseOwner}) {
             cudaFree(*p); *p = nullptr;
@@ -454,6 +512,16 @@ void addMesh(foilcfd_sim* sim, StlMesh&& mesh, const foilcfd_transform* tr,
     if (b.world.empty()) raise(FOILCFD_ERR_GEOMETRY, "STL has no triangles");
     sim->bodies.push_back(std::move(b));
     if (outBody) *outBody = static_cast<std::int32_t>(sim->bodies.size() - 1);
+}
+
+/// @brief Is the body a rotor model (an actuator disk or line, no geometry)?
+bool isModel(const Body& b) { return b.model != kModelNone; }
+
+/// @brief Moment point of a body in the world frame (what the kernel used):
+/// the caller's point, else the axis point of a rotor or rotor model, else
+/// the transform translation.
+V3 bodyRef(const Body& b) {
+    return b.momentRefSet ? b.momentRef : ((b.rotor || isModel(b)) ? b.pointW : b.translation);
 }
 
 // ===========================================================================
@@ -820,6 +888,468 @@ void wallUpdate(foilcfd_sim* sim) {
               "wall model update");
 }
 
+// ===========================================================================
+// Rotor models (actuator disk and line): the host side of
+// src/lib/rotor_models.cuh. Cell lists and point tables are made once at
+// the build; the post-collision hook launches the kernels every step; the
+// reported loads are the reaction of the force put into the air.
+// ===========================================================================
+
+/// pi in double precision.
+constexpr double kPiD = 3.14159265358979323846;
+
+/// Share of an actuator line's tip speed (|omega| R) the reference speed is
+/// raised to (foilcfd.h, "Rotor models"): the tip then travels at most
+/// u_lat / 0.3 cells per step (0.27 at the default 0.08), inside the one
+/// cell per step an actuator line must not pass (Troldborg 2009), and a
+/// slipstream of up to 0.3 of the tip speed stays at the lattice speed.
+constexpr double kActuatorLineTipShare = 0.3;
+
+/// The Gaussian is cut at this many widths (as rotor_models.cu), which
+/// bounds an actuator line's annulus of cells.
+constexpr double kLineCutWidths = 3.0;
+
+/// @brief Column @p col of a row table (3 doubles per row, r first, r
+/// strictly increasing) at @p r: piecewise-linear, flat past either end.
+double tableAt(const std::vector<double>& rows, int col, double r) {
+    const std::size_t n = rows.size() / 3;
+    if (n == 0) return 0.0;
+    if (r <= rows[0]) return rows[static_cast<std::size_t>(col)];
+    if (r >= rows[3 * (n - 1)]) return rows[3 * (n - 1) + static_cast<std::size_t>(col)];
+    std::size_t i = 1;
+    while (i < n && rows[3 * i] < r) ++i; // first row at or past r
+    const double r0 = rows[3 * (i - 1)], r1 = rows[3 * i];
+    const double t = (r - r0) / (r1 - r0);
+    const double v0 = rows[3 * (i - 1) + static_cast<std::size_t>(col)];
+    const double v1 = rows[3 * i + static_cast<std::size_t>(col)];
+    return v0 + t * (v1 - v0);
+}
+
+/// @brief Integral of column @p col over [hub, tip] as tableAt reads it:
+/// flat from hub to the first row, trapezoids between rows, flat from the
+/// last row to tip. Rows lie within [hub, tip] (validated at the add).
+double tableIntegral(const std::vector<double>& rows, int col, double hub, double tip) {
+    const std::size_t n = rows.size() / 3;
+    if (n == 0 || !(tip > hub)) return 0.0;
+    const auto c = static_cast<std::size_t>(col);
+    double sum = rows[c] * (rows[0] - hub);
+    for (std::size_t i = 1; i < n; ++i)
+        sum += 0.5 * (rows[3 * (i - 1) + c] + rows[3 * i + c]) * (rows[3 * i] - rows[3 * (i - 1)]);
+    sum += rows[3 * (n - 1) + c] * (tip - rows[3 * (n - 1)]);
+    return sum;
+}
+
+/// @brief A unit vector perpendicular to the unit @p a (from the tunnel
+/// axis least aligned with it), and the second one, e2 = a x e1.
+void perpendicularBasis(const V3& a, V3& e1, V3& e2) {
+    int k = 0;
+    for (int j = 1; j < 3; ++j)
+        if (std::fabs(a[j]) < std::fabs(a[k])) k = j;
+    V3 t{0.0, 0.0, 0.0};
+    t[static_cast<std::size_t>(k)] = 1.0;
+    e1 = sub(t, scale(a, dot(t, a)));
+    e1 = scale(e1, 1.0 / norm(e1)); // |e1| >= sqrt(2/3): a has a component >= 1/sqrt(3) elsewhere
+    e2 = cross(a, e1);
+}
+
+/// @brief The speed a rotor model adds to the reference speed [m/s]
+/// (foilcfd.h, "Rotor models").
+/// @param inflow The inflow speed [m/s].
+double modelSpeed(const foilcfd_sim* sim, const Body& b, double inflow) {
+    if (b.model == kModelDisk) {
+        // Ideal far wake of momentum theory in axial flow: T = 2 rho A
+        // v_i (V + v_i), wake speed V + 2 v_i.
+        const double T = std::fabs(tableIntegral(b.radial, 1, b.hubM, b.tipM));
+        const double A = kPiD * (b.tipM * b.tipM - b.hubM * b.hubM);
+        const double rho = sim->cfg.air_density_kgm3;
+        const double vi = -0.5 * inflow + std::sqrt(0.25 * inflow * inflow + T / (2.0 * rho * A));
+        return inflow + 2.0 * vi;
+    }
+    if (b.model == kModelLine) return kActuatorLineTipShare * std::fabs(b.omega) * b.tipM;
+    return 0.0;
+}
+
+/// @brief Upload a host vector into a fresh device buffer.
+template <class T>
+void devUpload(T** dst, const std::vector<T>& src, cudaStream_t stream, const char* what) {
+    devAlloc(dst, std::max<std::size_t>(src.size(), 1), what);
+    if (!src.empty())
+        cudaCheck(cudaMemcpyAsync(*dst, src.data(), src.size() * sizeof(T), cudaMemcpyHostToDevice, stream),
+                  what);
+}
+
+/// @brief Build an actuator disk's forced cells from the initial flags.
+///
+/// The loading per unit radius (dT/dr, dQ/dr) is spread over the annulus
+/// hub <= r <= tip with a raised-cosine axial profile
+/// phi(s) = (1 + cos(pi s / H)) / 2, |s| < H (H = thickness at half height,
+/// whose integral over s is H), so a ring of radius r carries the force
+/// densities dT/dr phi / (2 pi r H) along the axis and dQ/dr / r phi /
+/// (2 pi r H) around it. The discrete sums over every cell centre of the
+/// annulus (inside the grid or not) are then scaled to the table's
+/// integrals, so the cells carry the table's thrust and torque exactly;
+/// cells outside the grid or not plain fluid at the build are left out and
+/// their share with them. The air gets -T along the axis and the torque in
+/// the sense of the spin.
+void buildDisk(foilcfd_sim* sim, std::size_t bi, const std::vector<std::uint8_t>& flags) {
+    Body& b = sim->bodies[bi];
+    const double dx = sim->cfg.cell_size_m;
+    // ---- the disk in lattice coordinates (tunnel frame) ----------------------
+    b.axisT = mul(sim->R, b.axisW);
+    b.pointL = toLattice(sim, b.pointW);
+    b.omegaLat = sim->sc.angularVelocityToLattice(b.omega);
+    b.omegaBuild = std::fabs(b.omega);
+    const V3 a = b.axisT, c = b.pointL;
+    const double hubC = b.hubM / dx, tipC = b.tipM / dx, H = b.thickCells;
+    const double Hm = H * dx, vol = dx * dx * dx;
+    const double spin = b.omega < 0.0 ? -1.0 : 1.0;
+    const double fScale = sim->sc.forceToPhysical(1.0, sim->cfg.air_density_kgm3); // N per lattice force
+    if (!(fScale > 0.0) || !std::isfinite(fScale))
+        raise(FOILCFD_ERR_INTERNAL, "the force scale of the grid is not a positive number");
+
+    // ---- every cell centre of the annulus, unclipped box ---------------------
+    long long lo[3], hi[3];
+    for (int k = 0; k < 3; ++k) {
+        const double ak = std::fabs(a[k]);
+        const double ext = tipC * std::sqrt(std::max(0.0, 1.0 - ak * ak)) + H * ak;
+        lo[k] = static_cast<long long>(std::floor(c[k] - ext)) - 1;
+        hi[k] = static_cast<long long>(std::ceil(c[k] + ext)) + 1;
+    }
+    // The walk covers the whole annulus, in the grid or not (its sums set
+    // the scale below); a disk far larger than the grid is refused before
+    // it can make that walk unbounded.
+    {
+        const double walk = static_cast<double>(hi[0] - lo[0] + 1) * static_cast<double>(hi[1] - lo[1] + 1)
+                            * static_cast<double>(hi[2] - lo[2] + 1);
+        const double grid = static_cast<double>(sim->dims.cellCount());
+        if (walk > 8.0 * grid + 1.0e6)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "actuator disk (body " + std::to_string(bi)
+                                                    + ") is far larger than the grid");
+    }
+    struct Kept { long long cell; double fa, ft; V3 eth; V3 pos; };
+    std::vector<Kept> kept;
+    double sumT = 0.0, sumQ = 0.0;
+    const long long nx = sim->dims.nx, ny = sim->dims.ny, nz = sim->dims.nz;
+    const auto fluid = static_cast<std::uint8_t>(CellFlag::Fluid);
+    for (long long z = lo[2]; z <= hi[2]; ++z)
+        for (long long y = lo[1]; y <= hi[1]; ++y)
+            for (long long x = lo[0]; x <= hi[0]; ++x) {
+                const V3 p{x + 0.5, y + 0.5, z + 0.5};
+                const V3 d = sub(p, c);
+                const double s = dot(d, a);
+                if (std::fabs(s) >= H) continue;
+                const V3 rv = sub(d, scale(a, s));
+                const double r = norm(rv);
+                if (!(r > 0.0) || r < hubC || r > tipC) continue;
+                // Force on this cell [N] at full load: axial (the disk's
+                // thrust share) and tangential (its torque share / r).
+                const double phi = 0.5 * (1.0 + std::cos(kPiD * s / H));
+                const double rm = r * dx;
+                const double ring = phi / (2.0 * kPiD * rm * Hm) * vol;
+                const double fa = tableAt(b.radial, 1, rm) * ring;
+                const double ft = tableAt(b.radial, 2, rm) / rm * ring;
+                sumT += fa;
+                sumQ += ft * rm;
+                // Kept only inside the grid and on plain fluid.
+                if (x < 0 || x >= nx || y < 0 || y >= ny || z < 0 || z >= nz) continue;
+                const long long cell = x + nx * (y + ny * z);
+                if (flags[static_cast<std::size_t>(cell)] != fluid) continue;
+                const V3 er = scale(rv, 1.0 / r);
+                kept.push_back(Kept{cell, fa, ft, cross(a, er), p});
+            }
+    if (kept.empty())
+        raise(FOILCFD_ERR_GEOMETRY, "actuator disk (body " + std::to_string(bi)
+                                        + ") has no fluid cell inside the grid");
+
+    // ---- scale the discrete sums to the table's integrals ---------------------
+    const double T = tableIntegral(b.radial, 1, b.hubM, b.tipM);
+    const double Q = tableIntegral(b.radial, 2, b.hubM, b.tipM);
+    const double kT = (sumT != 0.0 && T / sumT > 0.0) ? T / sumT : 1.0;
+    const double kQ = (sumQ != 0.0 && Q / sumQ > 0.0) ? Q / sumQ : 1.0;
+
+    // ---- forces on the air in lattice units, and the reaction ----------------
+    const V3 refL{sim->hRefs[3 * bi], sim->hRefs[3 * bi + 1], sim->hRefs[3 * bi + 2]};
+    std::vector<long long> cells;
+    std::vector<float> fx, fy, fz;
+    cells.reserve(kept.size());
+    fx.reserve(kept.size()); fy.reserve(kept.size()); fz.reserve(kept.size());
+    V3 F{0, 0, 0}, M{0, 0, 0};
+    for (const Kept& k : kept) {
+        const V3 airN = add(scale(a, -kT * k.fa), scale(k.eth, spin * kQ * k.ft));
+        const V3 air = scale(airN, 1.0 / fScale);
+        cells.push_back(k.cell);
+        fx.push_back(static_cast<float>(air[0]));
+        fy.push_back(static_cast<float>(air[1]));
+        fz.push_back(static_cast<float>(air[2]));
+        F = sub(F, air);
+        M = sub(M, cross(sub(k.pos, refL), air));
+    }
+    for (int k = 0; k < 3; ++k) { b.diskReact[k] = F[k]; b.diskReact[3 + k] = M[k]; }
+    if (cells.size() > 0x7fffffffULL) raise(FOILCFD_ERR_INVALID_ARGUMENT, "the actuator disk covers too many cells");
+    devUpload(&b.dModelCells, cells, sim->stream, "actuator disk cells");
+    devUpload(&b.dDiskF[0], fx, sim->stream, "actuator disk forces");
+    devUpload(&b.dDiskF[1], fy, sim->stream, "actuator disk forces");
+    devUpload(&b.dDiskF[2], fz, sim->stream, "actuator disk forces");
+    b.modelCellCount = static_cast<int>(cells.size());
+    cudaCheck(cudaStreamSynchronize(sim->stream), "actuator disk upload"); // host vectors die here
+}
+
+/// @brief The polar of an actuator line at radius @p r [m]: the single
+/// polar, or the per-section ones read linearly between section rows.
+foilcfd_polar polarAtRadius(const Body& b, double r) {
+    if (b.polars.size() == 1) return b.polars[0];
+    const std::size_t n = b.sections.size() / 3;
+    if (r <= b.sections[0]) return b.polars[0];
+    if (r >= b.sections[3 * (n - 1)]) return b.polars[n - 1];
+    std::size_t i = 1;
+    while (i < n && b.sections[3 * i] < r) ++i;
+    const double t = (r - b.sections[3 * (i - 1)]) / (b.sections[3 * i] - b.sections[3 * (i - 1)]);
+    const foilcfd_polar& p0 = b.polars[i - 1];
+    const foilcfd_polar& p1 = b.polars[i];
+    auto lerp = [t](double u, double v) { return u + t * (v - u); };
+    foilcfd_polar p{};
+    p.cl_alpha_per_rad = lerp(p0.cl_alpha_per_rad, p1.cl_alpha_per_rad);
+    p.alpha0_deg = lerp(p0.alpha0_deg, p1.alpha0_deg);
+    p.cd0 = lerp(p0.cd0, p1.cd0);
+    p.k = lerp(p0.k, p1.k);
+    p.alpha_stall_deg = lerp(p0.alpha_stall_deg, p1.alpha_stall_deg);
+    p.cl_max = lerp(p0.cl_max, p1.cl_max);
+    return p;
+}
+
+/// @brief Build an actuator line: its points (one blade, the same for
+/// every blade), its layout and the annulus of cells its Gaussian reaches.
+///
+/// Points sit at the centres of equal segments between the first and last
+/// section. Past stall the polar follows Viterna & Corrigan (1982) with
+/// Cd_max = 1.11 + 0.018 AR (AR = blade span / mean chord; 2.01 past AR 50),
+/// its constants chosen so lift and drag are continuous at stall.
+void buildLine(foilcfd_sim* sim, std::size_t bi, const std::vector<std::uint8_t>& flags) {
+    Body& b = sim->bodies[bi];
+    const double dx = sim->cfg.cell_size_m;
+    const double deg = kPiD / 180.0;
+    // ---- the rotor in lattice coordinates (tunnel frame) ---------------------
+    b.axisT = mul(sim->R, b.axisW);
+    b.pointL = toLattice(sim, b.pointW);
+    b.omegaLat = sim->sc.angularVelocityToLattice(b.omega);
+    b.omegaBuild = std::fabs(b.omega);
+    const double hub = b.hubM, tip = b.tipM, span = tip - hub;
+
+    // ---- points along one blade ------------------------------------------------
+    int n = b.pointsPerBlade > 0 ? b.pointsPerBlade
+                                 : std::max(8, static_cast<int>(std::ceil(span / dx)));
+    n = std::min(n, 512);
+    const double seg = span / n;
+    std::vector<double> chords(static_cast<std::size_t>(n));
+    double chordSum = 0.0;
+    for (int k = 0; k < n; ++k) {
+        chords[static_cast<std::size_t>(k)] = tableAt(b.sections, 1, hub + (k + 0.5) * seg);
+        chordSum += chords[static_cast<std::size_t>(k)];
+    }
+    const double meanChord = chordSum / n;
+    const double ar = meanChord > 0.0 ? span / meanChord : 0.0;
+    const double cdMax = ar <= 50.0 ? 1.11 + 0.018 * ar : 2.01; // Viterna & Corrigan (1982)
+    b.hAlPoints.assign(static_cast<std::size_t>(n), lib::AlPoint{});
+    for (int k = 0; k < n; ++k) {
+        const double rm = hub + (k + 0.5) * seg;
+        const foilcfd_polar pol = polarAtRadius(b, rm);
+        lib::AlPoint& p = b.hAlPoints[static_cast<std::size_t>(k)];
+        p.r = static_cast<float>(rm / dx);
+        p.dr = static_cast<float>(seg / dx);
+        p.chord = static_cast<float>(chords[static_cast<std::size_t>(k)] / dx);
+        p.twist = static_cast<float>(tableAt(b.sections, 2, rm) * deg);
+        p.clAlpha = static_cast<float>(pol.cl_alpha_per_rad);
+        p.alpha0 = static_cast<float>(pol.alpha0_deg * deg);
+        p.cd0 = static_cast<float>(pol.cd0);
+        p.k = static_cast<float>(pol.k);
+        p.clMax = static_cast<float>(pol.cl_max);
+        // Post-stall constants from the stall point (angle from zero lift).
+        const double sz = (pol.alpha_stall_deg - pol.alpha0_deg) * deg;
+        const double cls = std::min(pol.cl_alpha_per_rad * sz, pol.cl_max);
+        const double cds = pol.cd0 + pol.k * cls * cls;
+        const double ss = std::sin(sz), cs = std::cos(sz); // sz in (0, 80 deg]: cs > 0
+        p.stallZ = static_cast<float>(sz);
+        p.vA1 = static_cast<float>(0.5 * cdMax);
+        p.vA2 = static_cast<float>((cls - cdMax * ss * cs) * ss / (cs * cs));
+        p.vB1 = static_cast<float>(cdMax);
+        p.vB2 = static_cast<float>((cds - cdMax * ss * ss) / cs);
+    }
+
+    // ---- layout ---------------------------------------------------------------
+    V3 e1, e2;
+    perpendicularBasis(b.axisT, e1, e2);
+    lib::AlGeometry& g = b.alGeo;
+    for (int k = 0; k < 3; ++k) {
+        g.center[k] = static_cast<float>(b.pointL[k]);
+        g.axis[k] = static_cast<float>(b.axisT[k]);
+        g.e1[k] = static_cast<float>(e1[k]);
+        g.e2[k] = static_cast<float>(e2[k]);
+    }
+    g.blades = b.blades;
+    g.perBlade = n;
+    g.epsilon = static_cast<float>(b.epsCells);
+    g.spin = static_cast<float>(b.spin);
+    g.tipRadius = static_cast<float>(tip / dx);
+    g.tipCorrection = b.tipCorrection ? 1 : 0;
+    g.periodicZ = sim->periodicZ ? 1 : 0;
+    // Shen et al. (2005): g = exp(-0.125 (B Omega R / U - 21)) + 0.1, with U
+    // the inflow along the axis at the build speed; in still air the ratio
+    // is unbounded and g takes its limit 0.1. The exponent is held below 50.
+    {
+        const V3 inflowW = v3(sim->cfg.inflow_ms);
+        const double u = std::fabs(dot(inflowW, b.axisW));
+        double gs = 0.1;
+        if (u > 0.0) {
+            const double ratio = b.blades * std::fabs(b.omega) * tip / u;
+            gs = std::exp(std::min(-0.125 * (ratio - 21.0), 50.0)) + 0.1;
+        }
+        g.shenG = static_cast<float>(gs);
+    }
+
+    // ---- the annulus the Gaussian reaches -----------------------------------------
+    const V3 a = b.axisT, c = b.pointL;
+    const double reach = kLineCutWidths * b.epsCells;
+    const double rIn = std::max(0.0, hub / dx - reach), rOut = tip / dx + reach;
+    long long lo[3], hi[3];
+    for (int k = 0; k < 3; ++k) {
+        const double ak = std::fabs(a[k]);
+        const double ext = rOut * std::sqrt(std::max(0.0, 1.0 - ak * ak)) + reach * ak;
+        lo[k] = std::max<long long>(static_cast<long long>(std::floor(c[k] - ext)) - 1, 0);
+        hi[k] = std::min<long long>(static_cast<long long>(std::ceil(c[k] + ext)) + 1,
+                                    (k == 0 ? sim->dims.nx : k == 1 ? sim->dims.ny : sim->dims.nz) - 1);
+    }
+    const long long nx = sim->dims.nx, ny = sim->dims.ny;
+    const auto fluid = static_cast<std::uint8_t>(CellFlag::Fluid);
+    std::vector<long long> cells;
+    for (long long z = lo[2]; z <= hi[2]; ++z)
+        for (long long y = lo[1]; y <= hi[1]; ++y)
+            for (long long x = lo[0]; x <= hi[0]; ++x) {
+                const V3 d = sub(V3{x + 0.5, y + 0.5, z + 0.5}, c);
+                const double s = dot(d, a);
+                if (std::fabs(s) > reach) continue;
+                const double r = norm(sub(d, scale(a, s)));
+                if (r < rIn || r > rOut) continue;
+                const long long cell = x + nx * (y + ny * z);
+                if (flags[static_cast<std::size_t>(cell)] != fluid) continue;
+                cells.push_back(cell);
+            }
+    if (cells.empty())
+        raise(FOILCFD_ERR_GEOMETRY, "actuator line (body " + std::to_string(bi)
+                                        + ") has no fluid cell inside the grid");
+    if (cells.size() > 0x7fffffffULL) raise(FOILCFD_ERR_INVALID_ARGUMENT, "the actuator line covers too many cells");
+
+    // ---- device copies ----------------------------------------------------------
+    devUpload(&b.dModelCells, cells, sim->stream, "actuator line cells");
+    devUpload(&b.dAlPoints, b.hAlPoints, sim->stream, "actuator line points");
+    const std::size_t total = static_cast<std::size_t>(b.blades) * static_cast<std::size_t>(n);
+    for (auto& p : b.dAlForce) {
+        devAlloc(&p, total, "actuator line forces");
+        cudaCheck(cudaMemsetAsync(p, 0, total * sizeof(float2), sim->stream), "actuator line forces");
+    }
+    b.modelCellCount = static_cast<int>(cells.size());
+    b.alCur = 0;
+    b.angle = 0.0;
+    b.alAngleAtUpdate = 0.0;
+    b.alSince = b.updateEvery; // the first step updates
+    cudaCheck(cudaStreamSynchronize(sim->stream), "actuator line upload"); // host vectors die here
+}
+
+/// @brief The solver's post-collision hook (LBMSolver::setPostCollisionHook):
+/// every rotor model's force on the freshly collided buffer. Enqueues only;
+/// never throws (it runs inside the solver's step loop).
+cudaError_t rotorModelHook(DeviceLatticeView fresh, long long step, void* user) noexcept {
+    auto* sim = static_cast<foilcfd_sim*>(user);
+    if (!sim) return cudaErrorInvalidValue;
+    // The startup ramp of this step: the disk's load and every spin follow
+    // it, as the walls and the inlet do.
+    const float ramp = rampFactor(sim, step);
+    for (Body& b : sim->bodies) {
+        if (b.model == kModelDisk) {
+            lib::ForcedCellsView v;
+            v.cell = b.dModelCells;
+            v.fx = b.dDiskF[0];
+            v.fy = b.dDiskF[1];
+            v.fz = b.dDiskF[2];
+            v.count = b.modelCellCount;
+            if (cudaError_t e = lib::launchDiskForcing(fresh, v, ramp, sim->stream); e != cudaSuccess)
+                return e;
+        } else if (b.model == kModelLine) {
+            const double omegaStep = b.omegaLat * static_cast<double>(ramp); // signed [rad/step]
+            // Keep the kernel's float angle small; the double one keeps counting.
+            const float angle = static_cast<float>(std::fmod(b.angle, 2.0 * kPiD));
+            if (b.alSince >= b.updateEvery) {
+                // New point forces into the other buffer, then make it current.
+                const int next = 1 - b.alCur;
+                if (cudaError_t e = lib::launchActuatorLineForces(
+                        fresh, b.alGeo, angle, static_cast<float>(omegaStep), b.dAlPoints,
+                        b.dAlForce[b.alCur], b.dAlForce[next], sim->stream);
+                    e != cudaSuccess)
+                    return e;
+                b.alCur = next;
+                b.alSince = 0;
+                b.alAngleAtUpdate = b.angle;
+            }
+            // The spread follows the blades every step.
+            if (cudaError_t e = lib::launchActuatorLineSpread(fresh, b.alGeo, angle, b.dAlPoints,
+                                                              b.dAlForce[b.alCur], 1.0f,
+                                                              b.dModelCells, b.modelCellCount,
+                                                              sim->stream);
+                e != cudaSuccess)
+                return e;
+            ++b.alSince;
+            b.angle += omegaStep;
+        }
+    }
+    return cudaSuccess;
+}
+
+/// @brief Add every rotor model's reaction to the host loads (lattice
+/// units, tunnel frame, moments about the slot points): a disk's fixed
+/// reaction times the ramp of the last step, a line's from the point forces
+/// of its latest update at that update's blade angle.
+void addModelLoads(foilcfd_sim* sim) {
+    const float ramp = sim->steps > 0 ? rampFactor(sim, sim->steps - 1) : 0.0f;
+    for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
+        const Body& b = sim->bodies[bi];
+        if (!isModel(b)) continue;
+        double* acc = &sim->hLoads[bi * static_cast<std::size_t>(lib::kLoadStride)];
+        if (b.model == kModelDisk) {
+            for (int k = 0; k < 6; ++k) acc[k] += static_cast<double>(ramp) * b.diskReact[k];
+            continue;
+        }
+        // ---- actuator line: read the latest point forces back -------------
+        const lib::AlGeometry& g = b.alGeo;
+        const std::size_t total = static_cast<std::size_t>(g.blades) * static_cast<std::size_t>(g.perBlade);
+        if (total == 0 || !b.dAlForce[b.alCur]) continue;
+        std::vector<float2> h(total);
+        cudaCheck(cudaMemcpyAsync(h.data(), b.dAlForce[b.alCur], total * sizeof(float2),
+                                  cudaMemcpyDeviceToHost, sim->stream),
+                  "actuator line force readback");
+        cudaCheck(cudaStreamSynchronize(sim->stream), "actuator line force readback");
+        const V3 axis{g.axis[0], g.axis[1], g.axis[2]};
+        const V3 e1{g.e1[0], g.e1[1], g.e1[2]}, e2{g.e2[0], g.e2[1], g.e2[2]};
+        const V3 center{g.center[0], g.center[1], g.center[2]};
+        const V3 refL{sim->hRefs[3 * bi], sim->hRefs[3 * bi + 1], sim->hRefs[3 * bi + 2]};
+        V3 F{0, 0, 0}, M{0, 0, 0};
+        for (int bl = 0; bl < g.blades; ++bl) {
+            const double psi = b.alAngleAtUpdate + 2.0 * kPiD * bl / g.blades;
+            const double s = std::sin(psi), co = std::cos(psi);
+            const V3 er = add(scale(e1, co), scale(e2, s));
+            const V3 em = scale(add(scale(e1, -s), scale(e2, co)), static_cast<double>(g.spin));
+            for (int k = 0; k < g.perBlade; ++k) {
+                const float2 fp = h[static_cast<std::size_t>(bl) * static_cast<std::size_t>(g.perBlade)
+                                    + static_cast<std::size_t>(k)];
+                const V3 pos = add(center, scale(er, b.hAlPoints[static_cast<std::size_t>(k)].r));
+                // The blade carries the opposite of what it pushes into the air.
+                const V3 react = scale(add(scale(axis, fp.x), scale(em, fp.y)), -1.0);
+                F = add(F, react);
+                M = add(M, cross(sub(pos, refL), react));
+            }
+        }
+        for (int k = 0; k < 3; ++k) { acc[k] += F[k]; acc[3 + k] += M[k]; }
+    }
+}
+
 /// @brief The whole build (see the file header for the order).
 void build(foilcfd_sim* sim) {
     const foilcfd_config& c = sim->cfg;
@@ -857,6 +1387,15 @@ void build(foilcfd_sim* sim) {
                 hi[k] = std::max(hi[k], static_cast<double>(b.world[i + k]));
             }
         refLen = std::max({refLen, hi[0] - lo[0], hi[1] - lo[1], hi[2] - lo[2]});
+        if (isModel(b)) {
+            // A rotor model has no triangles: its diameter is its size, and
+            // its characteristic speed joins the reference speed (foilcfd.h,
+            // "Rotor models").
+            refLen = std::max(refLen, 2.0 * b.tipM);
+            b.tipRadiusM = b.tipM;
+            uRef = std::max(uRef, modelSpeed(sim, b, norm(inflowW)));
+            continue;
+        }
         if (!b.rotor) continue;
         // Tip radius: farthest vertex from the axis line.
         double r2 = 0.0;
@@ -940,6 +1479,7 @@ void build(foilcfd_sim* sim) {
     // ---- 4. bodies ----------------------------------------------------------
     for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
         Body& b = sim->bodies[bi];
+        if (isModel(b)) continue; // no geometry: built after the solver (buildDisk / buildLine)
         b.triCount = static_cast<std::uint32_t>(b.world.size() / 9);
         // World metres -> lattice cells, and the vertex bounds.
         std::vector<float> lat(b.world.size());
@@ -1048,7 +1588,7 @@ void build(foilcfd_sim* sim) {
     std::vector<float> refs(static_cast<std::size_t>(lib::kLoadSlots) * 3, 0.0f);
     for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
         const Body& b = sim->bodies[bi];
-        const V3 refW = b.momentRefSet ? b.momentRef : (b.rotor ? b.pointW : b.translation);
+        const V3 refW = bodyRef(b);
         const V3 refL = toLattice(sim, refW);
         for (int k = 0; k < 3; ++k) refs[bi * 3 + k] = static_cast<float>(refL[k]);
         if (!b.rotor) continue;
@@ -1069,6 +1609,7 @@ void build(foilcfd_sim* sim) {
         if (norm(groundT) > 0.0) sim->moving = true;
     }
     sim->hMotion = motions;
+    sim->hRefs = refs; // rotor-model loads take their moments about these
     devAlloc(&sim->dMotion, motions.size(), "motion table");
     devAlloc(&sim->dRefs, refs.size(), "moment points");
     devAlloc(&sim->dLoads, static_cast<std::size_t>(lib::kLoadSlots) * lib::kLoadStride, "load accumulator");
@@ -1099,6 +1640,16 @@ void build(foilcfd_sim* sim) {
     } else if (sim->moving) {
         // Plain bounce-back (the faster kernel) unless something actually moves.
         sim->solver->setPrescribedWallVelocity(WallSlipView{sim->dUw[0], sim->dUw[1], sim->dUw[2]});
+    }
+    // ---- rotor models: cell lists from the initial flags, then the hook ----
+    // Without a model no hook is installed, so the solver steps exactly as
+    // it did before rotor models existed.
+    if (sim->modelCount > 0) {
+        for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
+            if (sim->bodies[bi].model == kModelDisk) buildDisk(sim, bi, initFlags);
+            else if (sim->bodies[bi].model == kModelLine) buildLine(sim, bi, initFlags);
+        }
+        sim->solver->setPostCollisionHook(&rotorModelHook, sim);
     }
     cudaCheck(cudaStreamSynchronize(sim->stream), "build");
     sim->built = true;
@@ -1170,6 +1721,9 @@ void refreshLoads(foilcfd_sim* sim) {
         for (std::size_t i = 0; i < n; ++i)
             if (i % lib::kLoadStride != 6) sim->hLoads[i] = 0.5 * (sim->hLoads[i] + pre[i]);
     }
+    // Rotor models touch no wall: their load is the reaction of the force
+    // they put into the air.
+    if (sim->modelCount > 0) addModelLoads(sim);
     sim->loadsStep = sim->steps;
 }
 
@@ -1343,9 +1897,39 @@ void measurePost(foilcfd_sim* sim) {
     sim->pairStep = sim->steps;
 }
 
-/// @brief Moment point of a body in the world frame (what the kernel used).
-V3 bodyRef(const Body& b) {
-    return b.momentRefSet ? b.momentRef : (b.rotor ? b.pointW : b.translation);
+/// @brief Common checks of a rotor model's placement; fills the body's axis,
+/// point and speed. Raises on anything out of range.
+void modelPlacement(Body& b, const double axis[3], const double point[3], double omega,
+                    const char* what) {
+    if (!finite3(axis) || !finite3(point) || !std::isfinite(omega))
+        raise(FOILCFD_ERR_INVALID_ARGUMENT, std::string(what) + " axis, point and omega must be finite");
+    const V3 a = v3(axis);
+    const double n = norm(a);
+    if (!(n > 0.0)) raise(FOILCFD_ERR_INVALID_ARGUMENT, std::string(what) + " axis is zero");
+    if (!(std::fabs(omega) > 0.0))
+        raise(FOILCFD_ERR_INVALID_ARGUMENT, std::string(what) + " omega must not be zero (its sign is the spin)");
+    if (std::fabs(omega) > 1.0e6 * 2.0 * kPiD / 60.0)
+        raise(FOILCFD_ERR_INVALID_ARGUMENT, std::string(what) + " omega is past 1e6 rpm");
+    b.axisW = scale(a, 1.0 / n);
+    b.pointW = v3(point);
+    b.omega = omega;
+}
+
+/// @brief Append a model body (no geometry) and return its index.
+std::int32_t pushModel(foilcfd_sim* sim, Body&& b) {
+    if (sim->bodies.size() >= static_cast<std::size_t>(lib::kMaxBodies))
+        raise(FOILCFD_ERR_INVALID_ARGUMENT,
+              "a simulation takes at most " + std::to_string(lib::kMaxBodies) + " bodies");
+    sim->bodies.push_back(std::move(b));
+    ++sim->modelCount;
+    return static_cast<std::int32_t>(sim->bodies.size() - 1);
+}
+
+/// @brief Format a number for an error sentence.
+std::string fmtNum(double v) {
+    char buf[48];
+    std::snprintf(buf, sizeof buf, "%.10g", v);
+    return buf;
 }
 
 } // namespace
@@ -1588,6 +2172,9 @@ FOILCFD_API foilcfd_status foilcfd_set_rotor(foilcfd_sim* sim, std::int32_t body
         if (!(n > 0.0)) raise(FOILCFD_ERR_INVALID_ARGUMENT, "rotor axis is zero");
         if (revoxelize_every < 0) raise(FOILCFD_ERR_INVALID_ARGUMENT, "revoxelize_every must be 0 or more");
         Body& b = bodyAt(sim, body);
+        if (isModel(b))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body)
+                                                    + " is a rotor model: its axis and speed were given when it was added");
         b.rotor = true;
         b.axisW = scale(a, 1.0 / n);
         b.pointW = v3(point_m);
@@ -1703,10 +2290,28 @@ FOILCFD_API foilcfd_status foilcfd_get_info(foilcfd_sim* sim, foilcfd_info* out)
     if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
     return guarded(sim, [&] {
         if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
-        if (out->struct_size != sizeof(foilcfd_info))
-            raise(FOILCFD_ERR_INVALID_ARGUMENT, "info.struct_size does not match this library");
-        std::memset(out, 0, sizeof(*out));
-        out->struct_size = sizeof(foilcfd_info);
+        // Two layouts are served: this header's, and ABI 2's, which ends
+        // where the ABI 3 fields begin. Only the caller's own bytes are
+        // written.
+        constexpr std::uint32_t kInfoSizeAbi2 =
+            static_cast<std::uint32_t>(offsetof(foilcfd_info, rotor_model_cells));
+        const std::uint32_t size = out->struct_size;
+        if (size != sizeof(foilcfd_info) && size != kInfoSizeAbi2)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "info.struct_size is " + std::to_string(size) + "; this library serves "
+                      + std::to_string(sizeof(foilcfd_info)) + " (ABI 3) or "
+                      + std::to_string(kInfoSizeAbi2) + " (ABI 2)");
+        const bool abi3 = size == sizeof(foilcfd_info);
+        std::memset(out, 0, size);
+        out->struct_size = size;
+        if (abi3) {
+            // Rotor models: their count is known before the build, their
+            // cells after it.
+            out->rotor_models = sim->modelCount;
+            long long cells = 0;
+            for (const Body& b : sim->bodies) cells += b.modelCellCount;
+            out->rotor_model_cells = cells;
+        }
         out->nx = sim->cfg.nx; out->ny = sim->cfg.ny; out->nz = sim->cfg.nz;
         out->cell_size_m = sim->cfg.cell_size_m;
         out->steps = sim->steps;
@@ -1756,7 +2361,7 @@ FOILCFD_API foilcfd_status foilcfd_get_body_info(foilcfd_sim* sim, std::int32_t 
         out->open_edges = b.openEdges;
         out->solid_cells = b.solidCells;
         out->odd_parity_rows = b.oddRows;
-        out->is_rotor = b.rotor ? 1 : 0;
+        out->is_rotor = (b.rotor || isModel(b)) ? 1 : 0;
         out->box[0] = b.box.x0; out->box[1] = b.box.y0; out->box[2] = b.box.z0;
         out->box[3] = b.box.x1; out->box[4] = b.box.y1; out->box[5] = b.box.z1;
         out->tip_radius_m = b.tipRadiusM;
@@ -1785,7 +2390,8 @@ FOILCFD_API foilcfd_status foilcfd_get_rotor_loads(foilcfd_sim* sim, std::int32_
         if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
         std::memset(out, 0, sizeof(*out));
         const Body& b = bodyAt(sim, body);
-        if (!b.rotor) raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body) + " is not a rotor");
+        if (!b.rotor && !isModel(b))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body) + " is not a rotor");
         foilcfd_loads l{};
         const V3 ref = bodyRef(b);
         slotLoads(sim, body, ref, &l);
@@ -1799,7 +2405,7 @@ FOILCFD_API foilcfd_status foilcfd_get_rotor_loads(foilcfd_sim* sim, std::int32_
         out->omega_rads = omegaNow;
         out->angle_rad = b.angle;
         out->revoxelizations = b.revoxCount;
-        out->revoxelize_every = sim->revoxEvery;
+        out->revoxelize_every = isModel(b) ? 0 : sim->revoxEvery; // a model is never voxelized
     });
 }
 
@@ -1898,7 +2504,12 @@ FOILCFD_API foilcfd_status foilcfd_set_rotor_speed(foilcfd_sim* sim, std::int32_
     if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
     return guarded(sim, [&] {
         Body& b = bodyAt(sim, body);
-        if (!b.rotor) raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body) + " is not a rotor");
+        if (b.model == kModelDisk)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "body " + std::to_string(body) + " is an actuator disk: its loading is one operating "
+                  "point, so its speed cannot change");
+        if (!b.rotor && !isModel(b))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body) + " is not a rotor");
         if (!std::isfinite(omega_rads)) raise(FOILCFD_ERR_INVALID_ARGUMENT, "omega must be a finite number");
         if (!sim->built) {
             b.omega = omega_rads; // before the build this is the build speed
@@ -1910,6 +2521,9 @@ FOILCFD_API foilcfd_status foilcfd_set_rotor_speed(foilcfd_sim* sim, std::int32_
                       + " rad/s this rotor was built for (give the top speed to foilcfd_set_rotor)");
         b.omega = omega_rads;
         b.omegaLat = sim->sc.angularVelocityToLattice(omega_rads);
+        // An actuator line has no wall to move: the hook reads omegaLat at
+        // the next step.
+        if (isModel(b)) return;
         lib::OwnerMotion& m = sim->hMotion[static_cast<std::size_t>(body)];
         for (int k = 0; k < 3; ++k) m.omega[k] = static_cast<float>(b.axisT[k] * b.omegaLat);
         uploadMotion(sim);
@@ -1921,6 +2535,9 @@ FOILCFD_API foilcfd_status foilcfd_get_triangles(foilcfd_sim* sim, std::int32_t 
     if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
     return guarded(sim, [&] {
         const Body& b = bodyAt(sim, body);
+        if (isModel(b))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body)
+                                                    + " is a rotor model and has no triangles");
         if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
         if (out_count < b.world.size())
             raise(FOILCFD_ERR_INVALID_ARGUMENT, "out holds " + std::to_string(out_count) + " floats, "
@@ -1935,6 +2552,9 @@ FOILCFD_API foilcfd_status foilcfd_get_surface_forces(foilcfd_sim* sim, std::int
     return guarded(sim, [&] {
         if (unmapped_links) *unmapped_links = 0;
         Body& b = bodyAt(sim, body);
+        if (isModel(b))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body)
+                                                    + " is a rotor model and has no surface");
         if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
         if (!sim->built) raise(FOILCFD_ERR_STATE, "no surface forces before the first step");
         const std::size_t nt = b.world.size() / 9;
@@ -1969,6 +2589,209 @@ FOILCFD_API foilcfd_status foilcfd_get_surface_forces(foilcfd_sim* sim, std::int
             for (int k = 0; k < 3; ++k) out[3 * t + k] = Fw[k];
         }
         if (unmapped_links) *unmapped_links = static_cast<std::int64_t>(pair ? std::max(miss[0], miss[1]) : miss[1]);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Rotor models (ABI 3). Every input is checked here, so a bad table never
+// reaches the build: the first bad row is named.
+// ---------------------------------------------------------------------------
+
+FOILCFD_API foilcfd_status foilcfd_add_actuator_disk(foilcfd_sim* sim, const foilcfd_actuator_disk* disk,
+                                                     std::int32_t* out_body) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        requireUnbuilt(sim, "adding an actuator disk");
+        if (!disk) raise(FOILCFD_ERR_INVALID_ARGUMENT, "disk is NULL");
+        if (disk->struct_size != sizeof(foilcfd_actuator_disk))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "disk.struct_size is " + std::to_string(disk->struct_size) + ", this library expects "
+                      + std::to_string(sizeof(foilcfd_actuator_disk)));
+        Body b;
+        b.name = "actuator disk";
+        b.model = kModelDisk;
+        modelPlacement(b, disk->axis, disk->point_m, disk->omega_rads, "actuator disk");
+        // ---- radii and thickness ----
+        const double hub = disk->hub_radius_m, tip = disk->tip_radius_m;
+        if (!std::isfinite(hub) || !std::isfinite(tip) || hub < 0.0 || !(tip > hub) || tip > 1.0e3)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "actuator disk radii must satisfy 0 <= hub_radius_m < tip_radius_m <= 1000");
+        const double thick = disk->thickness_cells == 0.0 ? 2.0 : disk->thickness_cells;
+        if (!std::isfinite(thick) || thick < 1.0 || thick > 8.0)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "actuator disk thickness_cells must be 0 (2) or 1 to 8");
+        // ---- the radial table ----
+        if (!disk->radial || disk->radial_rows < 1 || disk->radial_rows > 10000)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "actuator disk radial needs 1 to 10000 rows");
+        b.radial.assign(disk->radial, disk->radial + 3 * static_cast<std::size_t>(disk->radial_rows));
+        for (std::int32_t i = 0; i < disk->radial_rows; ++i) {
+            const double r = b.radial[3 * static_cast<std::size_t>(i)];
+            const double dT = b.radial[3 * static_cast<std::size_t>(i) + 1];
+            const double dQ = b.radial[3 * static_cast<std::size_t>(i) + 2];
+            const std::string row = "actuator disk radial[" + std::to_string(i) + "]";
+            if (!std::isfinite(r) || !std::isfinite(dT) || !std::isfinite(dQ))
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, row + " holds a non-finite number");
+            if (r < hub || r > tip)
+                raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                      row + ": r_m " + fmtNum(r) + " is outside the hub and tip radii");
+            if (i > 0 && !(r > b.radial[3 * static_cast<std::size_t>(i - 1)]))
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, row + ": r_m must strictly increase");
+            if (std::fabs(dT) > 1.0e7 || std::fabs(dQ) > 1.0e7)
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, row + ": dT_dr and dQ_dr must be within +-1e7");
+        }
+        b.hubM = hub;
+        b.tipM = tip;
+        b.thickCells = thick;
+        const std::int32_t idx = pushModel(sim, std::move(b));
+        if (out_body) *out_body = idx;
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_add_actuator_line(foilcfd_sim* sim, const foilcfd_actuator_line* line,
+                                                     std::int32_t* out_body) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        requireUnbuilt(sim, "adding an actuator line");
+        if (!line) raise(FOILCFD_ERR_INVALID_ARGUMENT, "line is NULL");
+        if (line->struct_size != sizeof(foilcfd_actuator_line))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "line.struct_size is " + std::to_string(line->struct_size) + ", this library expects "
+                      + std::to_string(sizeof(foilcfd_actuator_line)));
+        Body b;
+        b.name = "actuator line";
+        b.model = kModelLine;
+        modelPlacement(b, line->axis, line->point_m, line->omega_rads, "actuator line");
+        b.spin = line->omega_rads < 0.0 ? -1.0 : 1.0;
+        // ---- blades and options ----
+        if (line->blades < 1 || line->blades > 16)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "actuator line blades must be 1 to 16");
+        const double eps = line->epsilon_cells == 0.0 ? 2.0 : line->epsilon_cells;
+        if (!std::isfinite(eps) || eps < 1.0 || eps > 8.0)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "actuator line epsilon_cells must be 0 (2) or 1 to 8");
+        const int every = line->update_every == 0 ? 1 : line->update_every;
+        if (every < 1 || every > 1000)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "actuator line update_every must be 0 (1) or 1 to 1000");
+        if (line->points_per_blade != 0 && (line->points_per_blade < 2 || line->points_per_blade > 512))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "actuator line points_per_blade must be 0 (automatic) or 2 to 512");
+        // ---- sections ----
+        if (!line->sections || line->section_rows < 2 || line->section_rows > 1000)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "actuator line sections need 2 to 1000 rows");
+        b.sections.assign(line->sections, line->sections + 3 * static_cast<std::size_t>(line->section_rows));
+        for (std::int32_t i = 0; i < line->section_rows; ++i) {
+            const double r = b.sections[3 * static_cast<std::size_t>(i)];
+            const double chord = b.sections[3 * static_cast<std::size_t>(i) + 1];
+            const double twist = b.sections[3 * static_cast<std::size_t>(i) + 2];
+            const std::string row = "actuator line sections[" + std::to_string(i) + "]";
+            if (!std::isfinite(r) || !std::isfinite(chord) || !std::isfinite(twist))
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, row + " holds a non-finite number");
+            if (r < 0.0 || r > 1.0e3) raise(FOILCFD_ERR_INVALID_ARGUMENT, row + ": r_m must be 0 to 1000");
+            if (i > 0 && !(r > b.sections[3 * static_cast<std::size_t>(i - 1)]))
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, row + ": r_m must strictly increase");
+            if (!(chord > 0.0) || chord > 100.0)
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, row + ": chord_m must be above 0 and at most 100");
+            if (twist < -90.0 || twist > 90.0)
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, row + ": twist_deg must be -90 to 90");
+        }
+        // ---- polars ----
+        if (!line->polars || (line->polar_count != 1 && line->polar_count != line->section_rows))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "actuator line needs 1 polar, or one per section row (" + std::to_string(line->section_rows) + ")");
+        b.polars.assign(line->polars, line->polars + line->polar_count);
+        for (std::int32_t i = 0; i < line->polar_count; ++i) {
+            const foilcfd_polar& p = b.polars[static_cast<std::size_t>(i)];
+            const std::string which = "actuator line polar[" + std::to_string(i) + "]";
+            const double v[6] = {p.cl_alpha_per_rad, p.alpha0_deg, p.cd0, p.k, p.alpha_stall_deg, p.cl_max};
+            for (double x : v)
+                if (!std::isfinite(x)) raise(FOILCFD_ERR_INVALID_ARGUMENT, which + " holds a non-finite number");
+            if (!(p.cl_alpha_per_rad > 0.0) || p.cl_alpha_per_rad > 20.0)
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, which + ": cl_alpha_per_rad must be above 0 and at most 20");
+            if (p.alpha0_deg < -30.0 || p.alpha0_deg > 30.0)
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, which + ": alpha0_deg must be -30 to 30");
+            if (p.cd0 < 0.0 || p.cd0 > 2.0) raise(FOILCFD_ERR_INVALID_ARGUMENT, which + ": cd0 must be 0 to 2");
+            if (p.k < 0.0 || p.k > 10.0) raise(FOILCFD_ERR_INVALID_ARGUMENT, which + ": k must be 0 to 10");
+            if (!(p.alpha_stall_deg > p.alpha0_deg) || p.alpha_stall_deg > 60.0
+                || p.alpha_stall_deg - p.alpha0_deg > 80.0)
+                raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                      which + ": alpha_stall_deg must be above alpha0_deg, at most 60, and within 80 of alpha0_deg");
+            if (!(p.cl_max > 0.0) || p.cl_max > 5.0)
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, which + ": cl_max must be above 0 and at most 5");
+        }
+        b.blades = line->blades;
+        b.epsCells = eps;
+        b.tipCorrection = line->tip_correction != 0;
+        b.updateEvery = every;
+        b.pointsPerBlade = line->points_per_blade;
+        b.hubM = b.sections[0];
+        b.tipM = b.sections[3 * (static_cast<std::size_t>(line->section_rows) - 1)];
+        const std::int32_t idx = pushModel(sim, std::move(b));
+        if (out_body) *out_body = idx;
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_read_field_blocks(foilcfd_sim* sim, foilcfd_field field, std::int32_t block,
+                                                     float* out, size_t out_count, std::int32_t out_dims[3]) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        if (!sim->built) raise(FOILCFD_ERR_STATE, "no field before the first step");
+        if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
+        if (field != FOILCFD_FIELD_VELOCITY && field != FOILCFD_FIELD_PRESSURE)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "block means are for FOILCFD_FIELD_VELOCITY and FOILCFD_FIELD_PRESSURE");
+        const int smallest = std::min({sim->dims.nx, sim->dims.ny, sim->dims.nz});
+        if (block < 1 || block > 64 || block > smallest)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "block must be 1 to 64 and at most the smallest grid dimension");
+        // ---- the block grid -----------------------------------------------------
+        const GridDims od{sim->dims.nx / block, sim->dims.ny / block, sim->dims.nz / block};
+        const auto n = static_cast<std::size_t>(od.cellCount());
+        const std::size_t comps = field == FOILCFD_FIELD_VELOCITY ? 3 : 1;
+        if (out_count < n * comps)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "out has " + std::to_string(out_count) + " floats, the blocks need "
+                                                    + std::to_string(n * comps));
+        // ---- device block means into the staging buffer (5 planes) ----------
+        if (sim->gatherCap < 5 * n) {
+            cudaFree(sim->dGather); sim->dGather = nullptr; sim->gatherCap = 0;
+            devAlloc(&sim->dGather, 5 * n, "field staging");
+            sim->gatherCap = 5 * n;
+        }
+        const DeviceVelocityField v = sim->solver->velocityField();
+        cudaCheck(lib::launchBlockMeans(v.u, v.v, v.w, sim->solver->deviceRho(), sim->dFlags, sim->dims, block,
+                                        od, sim->dGather, sim->stream),
+                  "block means");
+        std::vector<float> host(5 * n);
+        cudaCheck(cudaMemcpyAsync(host.data(), sim->dGather, host.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost, sim->stream),
+                  "block means readback");
+        cudaCheck(cudaStreamSynchronize(sim->stream), "block means");
+        // ---- SI, NaN where a block holds no fluid ----------------------------------
+        const float nan = std::numeric_limits<float>::quiet_NaN();
+        const double c = static_cast<double>(sim->sc.dx) / static_cast<double>(sim->sc.dt);
+        for (std::size_t i = 0; i < n; ++i) {
+            const bool any = host[4 * n + i] > 0.0f;
+            if (field == FOILCFD_FIELD_VELOCITY) {
+                for (std::size_t k = 0; k < 3; ++k)
+                    out[3 * i + k] = any ? static_cast<float>(host[k * n + i] * c) : nan;
+            } else {
+                out[i] = any ? static_cast<float>(sim->sc.pressureToPhysical(host[3 * n + i],
+                                                                              sim->cfg.air_density_kgm3))
+                             : nan;
+            }
+        }
+        if (out_dims) { out_dims[0] = od.nx; out_dims[1] = od.ny; out_dims[2] = od.nz; }
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_state_fingerprint(foilcfd_sim* sim, std::uint64_t* out) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
+        *out = 0;
+        if (!sim->built) raise(FOILCFD_ERR_STATE, "no state before the first step");
+        if (!sim->dFingerprint) devAlloc(&sim->dFingerprint, 1, "fingerprint");
+        cudaCheck(lib::launchStateFingerprint(sim->solver->latticeView(), sim->dFingerprint, sim->stream),
+                  "fingerprint");
+        unsigned long long h = 0;
+        cudaCheck(cudaMemcpyAsync(&h, sim->dFingerprint, sizeof(h), cudaMemcpyDeviceToHost, sim->stream),
+                  "fingerprint readback");
+        cudaCheck(cudaStreamSynchronize(sim->stream), "fingerprint");
+        *out = static_cast<std::uint64_t>(h);
     });
 }
 
