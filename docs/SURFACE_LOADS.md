@@ -69,7 +69,8 @@ All little-endian. A 128-byte header, then one 52-byte record per triangle.
 
 Records are in the order of the triangles in the STL file, so record `k`
 belongs to facet `k` of the file, with one exception: the STL reader drops
-facets whose three vertices coincide exactly, so when a file holds such
+facets with two vertices bit-for-bit equal (any pair; src/geom/stl.cpp,
+hasIdenticalVertices), so when a file holds such
 slivers the later records shift down by one for each. `triangle_count` is
 what was kept, and `foilcfd_get_triangles` returns the same list. A facet
 with zero area that was kept has a zero normal; any force it collected is
