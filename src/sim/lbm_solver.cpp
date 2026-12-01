@@ -91,6 +91,11 @@ struct LBMSolver::Impl {
     /// outlet the app has always run with.
     float outletRho = 0.0f;
 
+    /// Wall numerics of the headless library (setWallNumerics); 0 / false
+    /// are the app's.
+    float oddTauMax = 0.0f;
+    bool  wallDensityLocal = false;
+
     /// @brief Wall velocity the coarse grid's bounce-back links carry this
     /// step: the wall model's slip when it is built, else the caller's
     /// prescribed field (inactive by default, so the app is unchanged).
@@ -1495,6 +1500,8 @@ cudaError_t LBMSolver::stepN(int n) {
         // never over-drives the still-developing field (no impulsive shock).
         params.uInlet = s.effectiveU();
         params.outletRho = s.outletRho;
+        params.oddTauMax = s.oddTauMax;
+        params.wallDensityLocal = s.wallDensityLocal;
         // Macroscopic stores feed rendering once per frame: only the batch's
         // final step pays the extra 16 B/cell of write traffic (plan 11).
         params.writeMacro = (i == n - 1);
@@ -2671,6 +2678,19 @@ void LBMSolver::setOutletDensity(float rho) {
     // Anything not a sane positive density (NaN, negative, absurd) turns the
     // anchor off rather than feeding the outlet a value that would blow up.
     impl_->outletRho = (std::isfinite(rho) && rho > 0.1f && rho < 10.0f) ? rho : 0.0f;
+}
+
+void LBMSolver::setInletSpeed(float uLat) {
+    // The low-Mach cap (plus rounding slack) is the hard limit of the method.
+    if (!std::isfinite(uLat) || uLat < 0.0f || uLat > kMaxULat * 1.0001f) return;
+    impl_->scaling.u_lat = uLat;
+}
+
+void LBMSolver::setWallNumerics(float oddTauMax, bool wallDensityLocal) {
+    // A cap at or below 1/2 (or NaN) would give a negative Lambda: off instead.
+    impl_->oddTauMax = (std::isfinite(oddTauMax) && oddTauMax > 0.5f && oddTauMax < 1e4f)
+                           ? oddTauMax : 0.0f;
+    impl_->wallDensityLocal = wallDensityLocal;
 }
 
 bool LBMSolver::replaceFlagsOnDevice(const std::uint8_t* d_newFlags,

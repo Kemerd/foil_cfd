@@ -69,23 +69,55 @@
  *  Resolution: when the walls can be trusted
  * ==========================================================================
  *  tau = 0.5 + 3 nu dt / dx^2 (foilcfd_info::tau) says how much of the
- *  viscosity the grid itself carries. Bounce-back walls, still or moving,
- *  resolve the flow next to them only while tau is clearly above 0.5.
- *  Measured with this library on a 96 x 32 x 24 tunnel at 10 m/s, dx 10 mm:
- *   - tau 0.548: a ground running with the flow carries -0.013 N against
- *     +1.40 N at rest (under 1%), the air over it stays at the inflow speed
- *     to 0.01 m/s, and a cube's drag settles to Cd 1.97 with no scatter;
- *   - tau 0.5048: the same ground running with the flow holds a spurious
- *     layer about a third slower than the air above it and a floor load
- *     two orders too large, and the ground at rest reads the wrong sign.
- *  Real air on a millimetre grid lands at the floor tau of 0.5005
- *  (foilcfd_info::tau_clamped): the Smagorinsky LES carries the bulk, but
- *  wall friction and the ground's effect on the air next to it are not
- *  resolved, and the app's wall model, which covers that regime, is not
- *  part of this library. Below tau of about 0.52, treat near-wall loads as
- *  qualitative. Since tau - 0.5 = 3 nu u_ref_lat / (U_ref dx), a finer
- *  cell, a higher lattice_speed (up to 0.12) or a higher viscosity (a lower
- *  Reynolds number) raises it.
+ *  viscosity the grid itself carries. Real air on a millimetre grid lands at
+ *  the floor tau of 0.5005 (foilcfd_info::tau_clamped), where the
+ *  Smagorinsky LES carries the bulk and the walls need three things this
+ *  library does (the app's own numerics are unchanged):
+ *   - The wall model (FOILCFD_WALLS_MODELLED, the default): the app's iMEM
+ *     law-of-the-wall slip on every wall, solved on the velocity relative to
+ *     that wall (a rolling road, a rotor surface), with the modelled shear
+ *     in the measured loads.
+ *   - The TRT odd relaxation time capped at 1 (Lambda = min(3/16,
+ *     (tau - 1/2) / 2)). With the magic 3/16, tau- = 0.5 + Lambda /
+ *     (tau - 0.5) is 8 at tau 0.524 and 375 at 0.5005: the odd moments a
+ *     moving wall or an inlet writes are never damped, and real air in an
+ *     empty tunnel swings between 7.4 and 11.2 m/s at a 10 m/s inflow. With
+ *     the cap it holds 9.8 to 9.95 m/s. Ladd's term uses the wall cell's own
+ *     density, so a matched wall leaves a uniform flow exactly uniform.
+ *   - Loads averaged over two steps. Near tau 1/2 the even moments barely
+ *     relax, so a moving wall's momentum exchange alternates step to step
+ *     with nearly equal and opposite parts (a floor running with real air:
+ *     -0.195 N on even steps, +0.196 N on odd ones). Every foilcfd_step ends
+ *     by measuring its last two steps, and foilcfd_get_loads,
+ *     foilcfd_get_rotor_loads and foilcfd_get_surface_forces report their
+ *     mean.
+ *  Measured with this library (test_capi), wall model on, 10 m/s:
+ *   - Real air (nu 1.5e-5), dx 1 mm, tau 0.5005, a 96 x 32 x 24 tunnel: a
+ *     floor at rest 0.0078 N, the same floor running with the flow
+ *     -0.0004 N (5 %); plain bounce-back 0.0051 N and 0.0004 N. The air over
+ *     the moving floor stays within 10 % of the inflow (the empty tunnel's
+ *     own spread is 2 %).
+ *   - A sharp cube of 12 cells in real air (Re 80000 asked; the clamp gives
+ *     an effective Re of 5760 to the grid, the LES the rest), 6.25 %
+ *     blockage: Cd 0.98, scatter 0.3 %. A cube in free stream has about
+ *     1.05; separation at its edges sets that, not the boundary layer.
+ *   - tau 0.524 (nu 1e-2, dx 10 mm): floor at rest 1.02 N, running with
+ *     the flow -0.010 N.
+ *   - tau 0.55 (nu 2e-2, dx 10 mm): floor 1.57 N against -0.020 N; the
+ *     resolved cube at Re 60 Cd 2.15 (the cap moves resolved results a few
+ *     per cent: 2.09 and 1.42 N with the magic Lambda).
+ *  What stays qualitative at the tau floor: skin friction on a surface at
+ *  rest. The grid's effective Reynolds number is about a fourteenth of the
+ *  real one and the law of the wall is a turbulent law, so a smooth
+ *  floor reads 0.0078 N where a laminar plate of that size carries about
+ *  0.0007 N (Blasius) and a turbulent one about 0.001 N. Treat friction-
+ *  dominated numbers as an upper bound; pressure loads (bluff-body drag,
+ *  the ground's effect through pressure, rotor thrust) are what this regime
+ *  measures. Since tau - 0.5 = 3 nu u_ref_lat / (U_ref dx), a finer cell, a
+ *  higher lattice_speed (up to 0.12) or a higher viscosity (a lower
+ *  Reynolds number) raises tau.
+ *  FOILCFD_WALLS_BOUNCE_BACK keeps the cap and the two-step loads but drops
+ *  the wall model.
  *
  * ==========================================================================
  *  Moving ground
@@ -106,7 +138,8 @@
  *  Method. A rotor is an ordinary STL body that turns about an axis through
  *  a point at a constant angular velocity omega. Its wall moves at
  *  u_w = omega x (r - p). Each bounce-back link returns its population plus
- *  Ladd's moving-boundary correction 6 w_q rho_w (c_q . u_w) (rho_w = 1),
+ *  Ladd's moving-boundary correction 6 w_q rho_w (c_q . u_w) (rho_w the
+ *  wall cell's own density; with the wall model, u_w carries its slip too),
  *  and the momentum exchange that measures the load uses the
  *  Galilean-invariant form of Wen et al. (2014):
  *    dP = (c_q - u_w) f_q + (c_q + u_w) f_q~ ,  f_q~ the returned population.
@@ -449,7 +482,10 @@ FOILCFD_API foilcfd_status foilcfd_get_info(foilcfd_sim* sim, foilcfd_info* out)
 
 /**
  * @brief Integrated loads on a body, or on the ground with
- *        FOILCFD_BODY_GROUND, measured at the current step.
+ *        FOILCFD_BODY_GROUND: the mean of the last two steps of the latest
+ *        foilcfd_step call (see "Resolution" for why one step is not a
+ *        load). Straight after a build with foilcfd_step(sim, 0), the present
+ *        state alone.
  */
 FOILCFD_API foilcfd_status foilcfd_get_loads(foilcfd_sim* sim, int32_t body,
                                              foilcfd_loads* out);
@@ -458,7 +494,8 @@ FOILCFD_API foilcfd_status foilcfd_get_loads(foilcfd_sim* sim, int32_t body,
 FOILCFD_API foilcfd_status foilcfd_get_body_info(foilcfd_sim* sim, int32_t body,
                                                  foilcfd_body_info* out);
 
-/** @brief Thrust, torque and power of a rotor body at the current step. */
+/** @brief Thrust, torque and power of a rotor body (the same two-step mean
+ *         as foilcfd_get_loads; omega and angle are the current ones). */
 FOILCFD_API foilcfd_status foilcfd_get_rotor_loads(foilcfd_sim* sim, int32_t body,
                                                    foilcfd_rotor_loads* out);
 
@@ -518,15 +555,21 @@ FOILCFD_API foilcfd_status foilcfd_set_rotor_speed(foilcfd_sim* sim, int32_t bod
 /**
  * @brief Copy a body's triangles as placed (scale, rotation and translation
  *        applied; a rotor at angle 0), world frame [m], 9 floats per
- *        triangle in STL file order.
+ *        triangle in STL file order (facets whose three vertices coincide
+ *        are dropped by the reader; foilcfd_body_info::triangles counts the
+ *        rest).
  * @param out_count Floats available (>= 9 * foilcfd_body_info::triangles).
  */
 FOILCFD_API foilcfd_status foilcfd_get_triangles(foilcfd_sim* sim, int32_t body,
                                                  float* out, size_t out_count);
 
 /**
- * @brief The air's force on each triangle of a body at the current step [N],
- *        world frame, 3 doubles per triangle in STL file order. Each
+ * @brief The air's force on each triangle of a body [N], world frame, 3
+ *        doubles per triangle in the order of foilcfd_get_triangles. The
+ *        first call for a body arms it and returns the present step alone;
+ *        from then on every foilcfd_step measures the body on its last two
+ *        steps, and later calls return that pair's mean, the same window as
+ *        foilcfd_get_loads. Each
  *        bounce-back link's gauge momentum exchange (with the modelled wall
  *        shear when the wall model is on) goes to the triangle nearest the
  *        link midpoint; a rotor's links are taken back to its placed pose

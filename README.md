@@ -313,9 +313,19 @@ propeller, a fan, a wheel), step, and read back per-body forces and moments, rot
 torque and shaft power, and velocity and pressure fields. Errors come back as codes and
 strings; no C++ exception crosses the ABI.
 
-`foilcfd_run` wraps it for scripts: a JSON case in, a JSON result out. Build it with the
-`lib-*` presets ([BUILDING.md](BUILDING.md#headless-library-foilcfd-windows-and-linux));
-`test_capi` is the C ABI's own test (a cube in a channel, a moving ground, a spinning paddle).
+Every wall, still or moving, runs the same wall model as the app (on by default, plain
+bounce-back on request), solved on the velocity relative to that wall, so a rolling road and
+a spinning blade get modelled friction too. Speeds may change between steps: the inflow and
+the road follow a car accelerating, a rotor spins up, a body pitches through a sweep. Each
+body's load can also come back per STL triangle, split into pressure and shear, for a
+structural solver ([docs/SURFACE_LOADS.md](docs/SURFACE_LOADS.md)).
+
+`foilcfd_run` wraps it for scripts: a JSON case in, a JSON result out (with time tables for
+the dynamic cases and a binary surface-load file per body). Build it with the `lib-*`
+presets ([BUILDING.md](BUILDING.md#headless-library-foilcfd-windows-and-linux)); `test_capi`
+is the C ABI's own test (a cube in a channel, moving grounds in resolved and real air, a
+spinning paddle, a cube at Re 80000, surface loads, speeds changed mid-run) and `test_run`
+runs `foilcfd_run` end to end on cases it writes.
 
 ## Requirements
 

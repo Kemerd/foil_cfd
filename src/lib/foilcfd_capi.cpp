@@ -44,7 +44,9 @@
 #include "geom/voxelizer_stl.cuh"
 #include "lib/body_kernels.cuh"
 #include "sim/lbm_solver.h"
+#include "sim/lbm_wallmodel.cuh"
 #include "sim/units.h"
+#include "sim/wall_model.h"
 
 using namespace foilcfd;
 
@@ -160,6 +162,69 @@ struct Body {
     std::int64_t revoxCount = 0;
     std::int64_t solidCells = 0;
     int          oddRows = 0;
+    double       omegaBuild = 0.0;   ///< |omega| at the build: the cap of set_rotor_speed.
+
+    // ---- surface loads (built on the first foilcfd_get_surface_forces) ----
+    std::vector<float> latTris;      ///< Lattice-frame triangles at angle 0 (host).
+    int*   dGridStart = nullptr;     ///< Bucket offsets (CSR).
+    int*   dGridIds   = nullptr;     ///< Triangle ids per bucket.
+    float* dTriForce  = nullptr;     ///< 3 floats per triangle: the call's last step.
+    float* dTriForcePre = nullptr;   ///< The same for the step before it.
+    unsigned long long* dMiss = nullptr; ///< Unmapped links [pre, post].
+    bool   surfaceArmed = false;     ///< Sampled at the end of every foilcfd_step.
+    std::int64_t surfaceStep = -1;   ///< Step the pair in dTriForce(Pre) belongs to.
+    lib::TriGridView grid;           ///< Device view (tris = dTris).
+};
+
+/// Steps between wall-model updates once the ramp is over. The app updates
+/// once per drawn frame; u_tau is a slow quantity and the update only moves
+/// it a quarter of the way per call (kWallModelEmaAlpha), so a short fixed
+/// cadence keeps the model's state as fresh as the app's without paying a
+/// launch per step.
+constexpr std::int64_t kWallModelEvery = 16;
+
+/// Cap on the TRT odd relaxation time (LBMSolver::setWallNumerics).
+constexpr float kOddTauMax = 1.0f;
+
+/// Cells added around the rotors' swept boxes for the region whose wall
+/// list is rebuilt at each re-voxelization: a wall cell's link mask reaches
+/// one cell, its normal stencil kWallNormalRadius cells and its sample point
+/// kWallSampleCellsCoarse cells, so any cell farther than this from a cell
+/// that can change keeps its entry.
+constexpr int kWallRegionPad = kWallNormalRadius + kWallSampleCellsCoarse - 1;
+
+/// @brief Device mirror of the wall model's cell list (wall_model.h layout).
+/// Entries [0, outer) never change after the build; entries [outer, count)
+/// lie in the rotor region and are replaced at every re-voxelization.
+struct WallList {
+    long long*     dCell   = nullptr; ///< Unpadded wall-cell index.
+    long long*     dSample = nullptr; ///< Unpadded sample-cell index.
+    float*         dN[3]   = {nullptr, nullptr, nullptr}; ///< Fluid normal.
+    float*         dDist   = nullptr; ///< Sample wall distance [cells].
+    std::uint32_t* dMask   = nullptr; ///< Bit q: pull link q is solid.
+    float*         dUTau   = nullptr; ///< Friction velocity (EMA state).
+    WallModelDeviceStats* dStats = nullptr;
+    int capacity = 0;                 ///< Allocated entries.
+    int count    = 0;                 ///< Live entries.
+    int outer    = 0;                 ///< Fixed entries (outside the region).
+    bool hasRegion = false;           ///< Rotors present.
+    lib::CellBox inner;               ///< Cells whose entries may change.
+    lib::CellBox scan;                ///< inner plus the stencil reach.
+    std::vector<long long> tailCells; ///< Host copy of the region's cells.
+
+    /// @brief Device view for the update kernel.
+    WallCellListView view() const {
+        return WallCellListView{dCell, dSample, dN[0], dN[1], dN[2], dDist,
+                                dMask, dUTau, count};
+    }
+
+    /// @brief Release every device allocation (safe to repeat).
+    void free() {
+        cudaFree(dCell); cudaFree(dSample);
+        for (float* p : dN) cudaFree(p);
+        cudaFree(dDist); cudaFree(dMask); cudaFree(dUTau); cudaFree(dStats);
+        *this = WallList{};
+    }
 };
 
 /// @brief Wall-clock seconds helper.
@@ -228,8 +293,19 @@ struct foilcfd_sim {
     lib::OwnerMotion* dMotion = nullptr;
     float*  dRefs  = nullptr;
     double* dLoads = nullptr;
+    double* dLoadsPre = nullptr;   ///< The step before the call's last (pair average).
     float*  dGather = nullptr;
     std::size_t gatherCap = 0;
+
+    // ---- motion over time ----
+    std::vector<lib::OwnerMotion> hMotion; ///< Host copy of dMotion.
+
+    // ---- wall model (FOILCFD_WALLS_MODELLED) ----
+    bool wallModel = false;              ///< Config asked for it.
+    std::uint16_t* dUt[3] = {nullptr, nullptr, nullptr}; ///< Wall + slip, what the step reads.
+    WallList wm;                         ///< The modelled wall cells.
+    float latticeRef = 0.0f;             ///< Lattice speed of U_ref (cutoff scale).
+    std::int64_t sinceWallModel = kWallModelEvery; ///< Steps since the last update (due at once).
 
     // ---- clocks ----
     std::int64_t steps = 0;
@@ -242,6 +318,7 @@ struct foilcfd_sim {
     // ---- load cache ----
     std::vector<double> hLoads;
     std::int64_t loadsStep = -1;
+    std::int64_t pairStep = -1;    ///< Step whose (pre, post) load pair is on the device.
 
     ~foilcfd_sim() { release(); }
 
@@ -252,11 +329,21 @@ struct foilcfd_sim {
             cudaFree(b.dTris); b.dTris = nullptr;
             cudaFree(b.dWork); b.dWork = nullptr;
             cudaFree(b.dSub);  b.dSub = nullptr;
+            cudaFree(b.dGridStart); b.dGridStart = nullptr;
+            cudaFree(b.dGridIds);   b.dGridIds = nullptr;
+            cudaFree(b.dTriForce);  b.dTriForce = nullptr;
+            cudaFree(b.dTriForcePre); b.dTriForcePre = nullptr;
+            cudaFree(b.dMiss); b.dMiss = nullptr;
+            b.surfaceArmed = false;
+            b.grid = lib::TriGridView{};
         }
+        cudaFree(dLoadsPre); dLoadsPre = nullptr;
         for (std::uint8_t** p : {&dFlags, &dOwner, &dBaseFlags, &dBaseOwner}) {
             cudaFree(*p); *p = nullptr;
         }
         for (auto& p : dUw) { cudaFree(p); p = nullptr; }
+        for (auto& p : dUt) { cudaFree(p); p = nullptr; }
+        wm.free();
         cudaFree(dMotion); dMotion = nullptr;
         cudaFree(dRefs); dRefs = nullptr;
         cudaFree(dLoads); dLoads = nullptr;
@@ -476,6 +563,245 @@ void devAlloc(T** p, std::size_t count, const char* what) {
                   + " MB: " + cudaGetErrorString(err));
 }
 
+// ===========================================================================
+// Wall model (FOILCFD_WALLS_MODELLED).
+//
+// The app's iMEM wall function (sim/wall_model.h builds the cell list on the
+// host, sim/lbm_wallmodel.cu solves Reichardt's law of the wall per cell and
+// turns the modelled shear into a slip velocity on the bounce-back links).
+// The library runs it on every wall, the ground included, with the wall's
+// own velocity as the base: the law is solved on the flow relative to the
+// wall and the stream-collide reads wall + slip from dUt. Rotors change the
+// wall cells every re-voxelization, so only the region around their swept
+// boxes is rescanned; the rest of the list is built once.
+// ===========================================================================
+
+/// @brief Is the unpadded @p cell inside @p box?
+bool cellInBox(const foilcfd_sim* sim, long long cell, const lib::CellBox& box) {
+    const long long nx = sim->dims.nx, nxny = nx * sim->dims.ny;
+    const long long z = cell / nxny, rem = cell - z * nxny;
+    const long long y = rem / nx, x = rem - y * nx;
+    return x >= box.x0 && x < box.x1 && y >= box.y0 && y < box.y1 && z >= box.z0 && z < box.z1;
+}
+
+/// @brief Grow @p box by @p pad cells on every side, clamped to the grid.
+lib::CellBox growBox(const foilcfd_sim* sim, const lib::CellBox& box, int pad) {
+    lib::CellBox g;
+    g.x0 = std::max(box.x0 - pad, 0); g.x1 = std::min(box.x1 + pad, sim->dims.nx);
+    g.y0 = std::max(box.y0 - pad, 0); g.y1 = std::min(box.y1 + pad, sim->dims.ny);
+    g.z0 = std::max(box.z0 - pad, 0); g.z1 = std::min(box.z1 + pad, sim->dims.nz);
+    return g;
+}
+
+/// @brief Append entry @p i of @p src to @p dst with its cell and sample
+/// indices replaced (sub-box to full-grid remap; identity for full lists).
+void appendWallEntry(WallCellList& dst, const WallCellList& src, std::size_t i,
+                     long long cell, long long sample) {
+    dst.cellIdx.push_back(cell);
+    dst.sampleIdx.push_back(sample);
+    dst.normalX.push_back(src.normalX[i]);
+    dst.normalY.push_back(src.normalY[i]);
+    dst.normalZ.push_back(src.normalZ[i]);
+    dst.sampleDist.push_back(src.sampleDist[i]);
+    dst.linkMask.push_back(src.linkMask[i]);
+}
+
+/// @brief Grow the device list to at least @p need entries, keeping the
+/// first wm.count entries (their u_tau EMA state included).
+void wallReserve(foilcfd_sim* sim, int need) {
+    WallList& wm = sim->wm;
+    if (need <= wm.capacity) return;
+    const int cap = std::max(need + need / 2, 1024);
+    WallList g; // new arrays only; the metadata stays on wm
+    try {
+        devAlloc(&g.dCell, cap, "wall model list");
+        devAlloc(&g.dSample, cap, "wall model list");
+        for (float*& p : g.dN) devAlloc(&p, cap, "wall model list");
+        devAlloc(&g.dDist, cap, "wall model list");
+        devAlloc(&g.dMask, cap, "wall model list");
+        devAlloc(&g.dUTau, cap, "wall model list");
+    } catch (...) {
+        g.free();
+        throw;
+    }
+    // Carry the live entries over, device to device.
+    const auto n = static_cast<std::size_t>(wm.count);
+    if (n > 0) {
+        auto copy = [&](void* dst, const void* src, std::size_t bytes) {
+            cudaCheck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDeviceToDevice, sim->stream),
+                      "wall model list copy");
+        };
+        copy(g.dCell, wm.dCell, n * sizeof(long long));
+        copy(g.dSample, wm.dSample, n * sizeof(long long));
+        for (int k = 0; k < 3; ++k) copy(g.dN[k], wm.dN[k], n * sizeof(float));
+        copy(g.dDist, wm.dDist, n * sizeof(float));
+        copy(g.dMask, wm.dMask, n * sizeof(std::uint32_t));
+        copy(g.dUTau, wm.dUTau, n * sizeof(float));
+        cudaCheck(cudaStreamSynchronize(sim->stream), "wall model list copy");
+    }
+    cudaFree(wm.dCell); cudaFree(wm.dSample);
+    for (float* p : wm.dN) cudaFree(p);
+    cudaFree(wm.dDist); cudaFree(wm.dMask); cudaFree(wm.dUTau);
+    wm.dCell = g.dCell; wm.dSample = g.dSample;
+    for (int k = 0; k < 3; ++k) wm.dN[k] = g.dN[k];
+    wm.dDist = g.dDist; wm.dMask = g.dMask; wm.dUTau = g.dUTau;
+    wm.capacity = cap;
+}
+
+/// @brief Upload @p l into the device list at @p offset, with u_tau from
+/// @p uTau (one per entry) or zero when it is empty. Synchronizes: the host
+/// vectors may die when the caller returns.
+void wallUpload(foilcfd_sim* sim, const WallCellList& l, int offset,
+                const std::vector<float>& uTau) {
+    WallList& wm = sim->wm;
+    const std::size_t n = l.size();
+    if (n == 0) return;
+    if (offset < 0 || offset + static_cast<long long>(n) > wm.capacity)
+        raise(FOILCFD_ERR_INTERNAL, "wall model list upload past its capacity");
+    auto up = [&](void* dst, const void* src, std::size_t bytes) {
+        cudaCheck(cudaMemcpyAsync(dst, src, bytes, cudaMemcpyHostToDevice, sim->stream),
+                  "wall model list upload");
+    };
+    up(wm.dCell + offset, l.cellIdx.data(), n * sizeof(long long));
+    up(wm.dSample + offset, l.sampleIdx.data(), n * sizeof(long long));
+    up(wm.dN[0] + offset, l.normalX.data(), n * sizeof(float));
+    up(wm.dN[1] + offset, l.normalY.data(), n * sizeof(float));
+    up(wm.dN[2] + offset, l.normalZ.data(), n * sizeof(float));
+    up(wm.dDist + offset, l.sampleDist.data(), n * sizeof(float));
+    up(wm.dMask + offset, l.linkMask.data(), n * sizeof(std::uint32_t));
+    if (uTau.size() == n)
+        up(wm.dUTau + offset, uTau.data(), n * sizeof(float));
+    else
+        cudaCheck(cudaMemsetAsync(wm.dUTau + offset, 0, n * sizeof(float), sim->stream),
+                  "wall model state clear");
+    cudaCheck(cudaStreamSynchronize(sim->stream), "wall model list upload");
+}
+
+/// @brief Build the whole wall list from the initial flags (bodies, rotors
+/// at angle 0, the ground) and split it into the fixed part and the rotor
+/// region.
+void wallBuild(foilcfd_sim* sim, const std::vector<std::uint8_t>& flags) {
+    WallList& wm = sim->wm;
+    // ---- rotor region: the union of the swept boxes, grown twice ----------
+    lib::CellBox region;
+    bool any = false;
+    for (const Body& b : sim->bodies) {
+        if (!b.rotor) continue;
+        if (!any) { region = b.box; any = true; continue; }
+        region.x0 = std::min(region.x0, b.box.x0); region.x1 = std::max(region.x1, b.box.x1);
+        region.y0 = std::min(region.y0, b.box.y0); region.y1 = std::max(region.y1, b.box.y1);
+        region.z0 = std::min(region.z0, b.box.z0); region.z1 = std::max(region.z1, b.box.z1);
+    }
+    wm.hasRegion = any;
+    if (any) {
+        wm.inner = growBox(sim, region, kWallRegionPad);
+        wm.scan = growBox(sim, wm.inner, kWallRegionPad);
+        // The list builder wraps z periodically within the grid it is given;
+        // a scan box that reaches a z face takes the whole span so its wrap
+        // is the full grid's.
+        if (wm.scan.z0 == 0 || wm.scan.z1 == sim->dims.nz) {
+            wm.scan.z0 = 0;
+            wm.scan.z1 = sim->dims.nz;
+        }
+    }
+
+    // ---- the full list, split -------------------------------------------
+    const WallCellList full =
+        buildWallCellList(sim->dims, flags, flags, kWallSampleCellsCoarse);
+    WallCellList fixed, inRegion;
+    for (std::size_t i = 0; i < full.size(); ++i) {
+        const bool r = any && cellInBox(sim, full.cellIdx[i], wm.inner);
+        appendWallEntry(r ? inRegion : fixed, full, i, full.cellIdx[i], full.sampleIdx[i]);
+    }
+    const long long total = static_cast<long long>(fixed.size() + inRegion.size());
+    if (total > 0x7fffffffLL)
+        raise(FOILCFD_ERR_INVALID_ARGUMENT, "the wall model's cell list is too large");
+    if (total > 0) wallReserve(sim, static_cast<int>(total));
+    wm.outer = static_cast<int>(fixed.size());
+    wallUpload(sim, fixed, 0, {});
+    wallUpload(sim, inRegion, wm.outer, {});
+    wm.count = static_cast<int>(total);
+    wm.tailCells = inRegion.cellIdx;
+    devAlloc(&wm.dStats, 1, "wall model stats");
+    cudaCheck(cudaMemsetAsync(wm.dStats, 0, sizeof(WallModelDeviceStats), sim->stream),
+              "wall model stats clear");
+}
+
+/// @brief After a re-voxelization: rescan the rotor region on the new flags
+/// and replace the region's entries. Cells that stay wall cells keep their
+/// u_tau, so the model's state does not restart at every swap.
+void wallRebuildRegion(foilcfd_sim* sim) {
+    WallList& wm = sim->wm;
+    if (!wm.hasRegion || !wm.scan.valid()) return;
+    const lib::CellBox& s = wm.scan;
+    // ---- the scan box's flags, and the region's u_tau, to the host -------
+    std::vector<std::uint8_t> sub(static_cast<std::size_t>(s.cells()));
+    cudaMemcpy3DParms p{};
+    p.srcPtr = make_cudaPitchedPtr(sim->dFlags, static_cast<std::size_t>(sim->dims.nx),
+                                   static_cast<std::size_t>(sim->dims.nx),
+                                   static_cast<std::size_t>(sim->dims.ny));
+    p.srcPos = make_cudaPos(static_cast<std::size_t>(s.x0), static_cast<std::size_t>(s.y0),
+                            static_cast<std::size_t>(s.z0));
+    p.dstPtr = make_cudaPitchedPtr(sub.data(), static_cast<std::size_t>(s.nx()),
+                                   static_cast<std::size_t>(s.nx()),
+                                   static_cast<std::size_t>(s.ny()));
+    p.extent = make_cudaExtent(static_cast<std::size_t>(s.nx()), static_cast<std::size_t>(s.ny()),
+                               static_cast<std::size_t>(s.nz()));
+    p.kind = cudaMemcpyDeviceToHost;
+    cudaCheck(cudaMemcpy3DAsync(&p, sim->stream), "rotor region flag download");
+    std::vector<float> oldTau(wm.tailCells.size());
+    if (!oldTau.empty())
+        cudaCheck(cudaMemcpyAsync(oldTau.data(), wm.dUTau + wm.outer, oldTau.size() * sizeof(float),
+                                  cudaMemcpyDeviceToHost, sim->stream),
+                  "wall model state download");
+    cudaCheck(cudaStreamSynchronize(sim->stream), "rotor region download");
+
+    // ---- rescan, keep the inner region, map back to the full grid ---------
+    const GridDims sd{s.nx(), s.ny(), s.nz()};
+    const WallCellList local = buildWallCellList(sd, sub, sub, kWallSampleCellsCoarse);
+    const long long nx = sim->dims.nx, nxny = nx * sim->dims.ny;
+    const long long snx = s.nx(), snxny = snx * s.ny();
+    auto toGlobal = [&](long long li) {
+        const long long z = li / snxny, rem = li - z * snxny;
+        const long long y = rem / snx, x = rem - y * snx;
+        return (x + s.x0) + nx * (y + s.y0) + nxny * (z + s.z0);
+    };
+    WallCellList region;
+    std::vector<float> tau;
+    std::size_t j = 0; // merge cursor: both cell lists ascend
+    for (std::size_t i = 0; i < local.size(); ++i) {
+        const long long cell = toGlobal(local.cellIdx[i]);
+        if (!cellInBox(sim, cell, wm.inner)) continue;
+        appendWallEntry(region, local, i, cell, toGlobal(local.sampleIdx[i]));
+        while (j < wm.tailCells.size() && wm.tailCells[j] < cell) ++j;
+        tau.push_back(j < wm.tailCells.size() && wm.tailCells[j] == cell ? oldTau[j] : 0.0f);
+    }
+    const long long total = static_cast<long long>(wm.outer) + static_cast<long long>(region.size());
+    if (total > 0x7fffffffLL)
+        raise(FOILCFD_ERR_INVALID_ARGUMENT, "the wall model's cell list is too large");
+    if (total > 0) wallReserve(sim, static_cast<int>(total));
+    wallUpload(sim, region, wm.outer, tau);
+    wm.count = static_cast<int>(total);
+    wm.tailCells = std::move(region.cellIdx);
+}
+
+/// @brief One wall-model update on the current populations: u_tau and the
+/// slip of every listed cell, written as wall + slip into dUt.
+void wallUpdate(foilcfd_sim* sim) {
+    sim->sinceWallModel = 0;
+    if (!sim->wallModel || sim->wm.count <= 0) return;
+    WallModelParams p;
+    p.wallDensityLocal = true; // as the step's Ladd term (setWallNumerics)
+    // The molecular lattice viscosity the step runs at, ramp included.
+    p.nuLat = std::max((sim->solver->currentTau() - 0.5f) / 3.0f, 1e-7f);
+    p.utCutoff = 1e-3f * sim->latticeRef;
+    const WallSlipView base = sim->moving ? WallSlipView{sim->dUw[0], sim->dUw[1], sim->dUw[2]}
+                                          : WallSlipView{};
+    cudaCheck(launchWallModelUpdate(sim->wm.view(), sim->solver->latticeView(), sim->dUt[0],
+                                    sim->dUt[1], sim->dUt[2], p, sim->wm.dStats, sim->stream, base),
+              "wall model update");
+}
+
 /// @brief The whole build (see the file header for the order).
 void build(foilcfd_sim* sim) {
     const foilcfd_config& c = sim->cfg;
@@ -540,6 +866,7 @@ void build(foilcfd_sim* sim) {
                                          static_cast<float>(latticeSpeed));
     if (!(sim->sc.dt > 0.0f) || !std::isfinite(sim->sc.tau))
         raise(FOILCFD_ERR_INVALID_ARGUMENT, "the cell size, speeds and viscosity give no usable time step");
+    sim->latticeRef = static_cast<float>(latticeSpeed);
 
     // ---- 3. base flags on the host -----------------------------------------
     const long long ncells = sim->dims.cellCount();
@@ -574,7 +901,8 @@ void build(foilcfd_sim* sim) {
     std::size_t freeB = 0, totalB = 0;
     cudaCheck(cudaMemGetInfo(&freeB, &totalB), "device memory query");
     const double need = static_cast<double>(sim->dims.paddedCellCount()) * (2.0 * kQ * sizeof(FPop) + 1.0)
-                      + static_cast<double>(ncells) * (4 * sizeof(float) + 5 + 3 * sizeof(std::uint16_t));
+                      + static_cast<double>(ncells) * (4 * sizeof(float) + 5 + 3 * sizeof(std::uint16_t))
+                      + (sim->wallModel ? static_cast<double>(ncells) * 3 * sizeof(std::uint16_t) : 0.0);
     if (need > 0.95 * static_cast<double>(freeB))
         raise(FOILCFD_ERR_OUT_OF_MEMORY,
               "the grid needs about " + std::to_string(static_cast<long long>(need / 1048576.0))
@@ -634,6 +962,8 @@ void build(foilcfd_sim* sim) {
         if (!b.box.valid())
             raise(FOILCFD_ERR_GEOMETRY, "body " + std::to_string(bi) + " (" + b.name
                                             + ") lies entirely outside the domain");
+        b.latTris = lat;
+        b.omegaBuild = std::fabs(b.omega);
         devAlloc(&b.dTris, lat.size(), "body triangles");
         devAlloc(&b.dWork, lat.size(), "body triangle scratch");
         devAlloc(&b.dSub, static_cast<std::size_t>(b.box.cells()), "body voxel box");
@@ -688,6 +1018,12 @@ void build(foilcfd_sim* sim) {
     // (seen at about +8 to +13 % on short tunnels), and the equilibrium inlet
     // then delivers the inflow speed divided by that factor.
     sim->solver->setOutletDensity(1.0f);
+    // Wall numerics measured for the library (foilcfd.h, "Resolution"): the
+    // TRT odd relaxation time capped, so near tau 1/2 the odd modes a moving
+    // wall writes are damped instead of left to ring, and Ladd's term with
+    // the wall cell's own density, so a matched wall leaves a uniform flow
+    // exactly uniform at any density.
+    sim->solver->setWallNumerics(kOddTauMax, true);
 
     // ---- motion table, moment points, wall-velocity field --------------------
     std::vector<lib::OwnerMotion> motions(lib::kLoadSlots);
@@ -714,9 +1050,11 @@ void build(foilcfd_sim* sim) {
         }
         if (norm(groundT) > 0.0) sim->moving = true;
     }
+    sim->hMotion = motions;
     devAlloc(&sim->dMotion, motions.size(), "motion table");
     devAlloc(&sim->dRefs, refs.size(), "moment points");
     devAlloc(&sim->dLoads, static_cast<std::size_t>(lib::kLoadSlots) * lib::kLoadStride, "load accumulator");
+    devAlloc(&sim->dLoadsPre, static_cast<std::size_t>(lib::kLoadSlots) * lib::kLoadStride, "load accumulator");
     cudaCheck(cudaMemcpyAsync(sim->dMotion, motions.data(), motions.size() * sizeof(lib::OwnerMotion),
                               cudaMemcpyHostToDevice, sim->stream), "motion upload");
     cudaCheck(cudaMemcpyAsync(sim->dRefs, refs.data(), refs.size() * sizeof(float),
@@ -725,9 +1063,19 @@ void build(foilcfd_sim* sim) {
         devAlloc(&p, ncz, "wall velocity field");
         cudaCheck(cudaMemsetAsync(p, 0, ncz * sizeof(std::uint16_t), sim->stream), "wall velocity clear");
     }
-    // Plain bounce-back (the faster kernel) unless something actually moves.
-    if (sim->moving)
+    if (sim->wallModel) {
+        // The wall model: the step reads wall + slip from dUt on every wall,
+        // still or moving; dUw keeps the walls' own velocity as the base.
+        for (auto& p : sim->dUt) {
+            devAlloc(&p, ncz, "wall slip field");
+            cudaCheck(cudaMemsetAsync(p, 0, ncz * sizeof(std::uint16_t), sim->stream), "wall slip clear");
+        }
+        wallBuild(sim, initFlags);
+        sim->solver->setPrescribedWallVelocity(WallSlipView{sim->dUt[0], sim->dUt[1], sim->dUt[2]});
+    } else if (sim->moving) {
+        // Plain bounce-back (the faster kernel) unless something actually moves.
         sim->solver->setPrescribedWallVelocity(WallSlipView{sim->dUw[0], sim->dUw[1], sim->dUw[2]});
+    }
     cudaCheck(cudaStreamSynchronize(sim->stream), "build");
     sim->built = true;
 }
@@ -747,24 +1095,57 @@ void revoxelize(foilcfd_sim* sim) {
     std::string err;
     if (!sim->solver->replaceFlagsOnDevice(sim->dFlags, nullptr, &err))
         raise(FOILCFD_ERR_CUDA, "rotor geometry swap failed: " + err);
+    if (sim->wallModel) wallRebuildRegion(sim); // the rotor's wall cells moved
     sim->slipDirty = true; // new wall cells need their velocity
 }
 
+/// @brief Momentum-exchange reduction of every owner on the current
+/// populations into @p out (zeroed by the wrapper).
+void reduceLoads(foilcfd_sim* sim, double* out) {
+    // The walls' own velocity, and (wall model) the total the step used:
+    // the momentum exchange then carries the modelled wall shear.
+    const bool uw = sim->moving, ut = sim->wallModel;
+    cudaCheck(lib::launchBodyLoads(sim->solver->latticeView(), sim->dOwner,
+                                   uw ? sim->dUw[0] : nullptr, uw ? sim->dUw[1] : nullptr,
+                                   uw ? sim->dUw[2] : nullptr, ut ? sim->dUt[0] : nullptr,
+                                   ut ? sim->dUt[1] : nullptr, ut ? sim->dUt[2] : nullptr,
+                                   sim->dRefs, sim->periodicZ, out, sim->stream),
+              "load reduction");
+}
+
 /// @brief Refresh the per-owner loads if the step moved since the last read.
+///
+/// Near tau 1/2 a moving wall's exchange carries a period-2 component: the
+/// even moments barely relax (1 - 1/tau is about -1), so one step's force
+/// and the next step's swing about the mean with nearly equal and opposite
+/// parts. Measured on a floor running with the flow in real air at 1 mm
+/// cells: -0.195 N on even steps, +0.196 N on odd steps, 0.0004 N for the
+/// pair, against 0.005 N for the same floor at rest. A single step's loads
+/// are therefore not a load; every foilcfd_step ends by reducing its last
+/// two steps (pairStep), and the loads are their mean. Only before any step
+/// was taken (step 0) is a single reduction all there is.
 void refreshLoads(foilcfd_sim* sim) {
     if (!sim->built) raise(FOILCFD_ERR_STATE, "no loads before the first step");
     if (sim->loadsStep == sim->steps) return;
-    const bool uw = sim->moving;
-    cudaCheck(lib::launchBodyLoads(sim->solver->latticeView(), sim->dOwner,
-                                   uw ? sim->dUw[0] : nullptr, uw ? sim->dUw[1] : nullptr,
-                                   uw ? sim->dUw[2] : nullptr, sim->dRefs, sim->periodicZ,
-                                   sim->dLoads, sim->stream),
-              "load reduction");
-    sim->hLoads.assign(static_cast<std::size_t>(lib::kLoadSlots) * lib::kLoadStride, 0.0);
-    cudaCheck(cudaMemcpyAsync(sim->hLoads.data(), sim->dLoads, sim->hLoads.size() * sizeof(double),
+    const auto n = static_cast<std::size_t>(lib::kLoadSlots) * lib::kLoadStride;
+    const bool pair = sim->pairStep == sim->steps;
+    if (!pair) reduceLoads(sim, sim->dLoads);
+    sim->hLoads.assign(n, 0.0);
+    std::vector<double> pre(pair ? n : 0, 0.0);
+    cudaCheck(cudaMemcpyAsync(sim->hLoads.data(), sim->dLoads, n * sizeof(double),
                               cudaMemcpyDeviceToHost, sim->stream),
               "load readback");
+    if (pair)
+        cudaCheck(cudaMemcpyAsync(pre.data(), sim->dLoadsPre, n * sizeof(double),
+                                  cudaMemcpyDeviceToHost, sim->stream),
+                  "load readback");
     cudaCheck(cudaStreamSynchronize(sim->stream), "load reduction");
+    if (pair) {
+        // Forces and moments average; the link count (slot entry 6) is the
+        // last step's.
+        for (std::size_t i = 0; i < n; ++i)
+            if (i % lib::kLoadStride != 6) sim->hLoads[i] = 0.5 * (sim->hLoads[i] + pre[i]);
+    }
     sim->loadsStep = sim->steps;
 }
 
@@ -788,6 +1169,154 @@ void slotLoads(foilcfd_sim* sim, int slot, const V3& refW, foilcfd_loads* out) {
     out->wall_links = static_cast<std::int64_t>(a[6]);
     if (!std::isfinite(F[0]) || !std::isfinite(F[1]) || !std::isfinite(F[2]))
         raise(FOILCFD_ERR_DIVERGED, "loads are not finite: the flow has diverged");
+}
+
+/// @brief Push the host motion table to the device and mark the wall
+/// velocities for a refresh; arms the moving-wall path the first time
+/// anything moves after a still build.
+void uploadMotion(foilcfd_sim* sim) {
+    cudaCheck(cudaMemcpyAsync(sim->dMotion, sim->hMotion.data(),
+                              sim->hMotion.size() * sizeof(lib::OwnerMotion),
+                              cudaMemcpyHostToDevice, sim->stream),
+              "motion upload");
+    cudaCheck(cudaStreamSynchronize(sim->stream), "motion upload");
+    if (!sim->moving) {
+        sim->moving = true;
+        if (!sim->wallModel)
+            sim->solver->setPrescribedWallVelocity(WallSlipView{sim->dUw[0], sim->dUw[1], sim->dUw[2]});
+    }
+    sim->slipDirty = true;
+}
+
+/// Bucket edge of the surface-load triangle grid [cells]: a link midpoint
+/// sits within about a cell of its facet, so the 27 buckets around it reach
+/// at least this far in every direction.
+constexpr float kTriBucket = 4.0f;
+
+/// Most buckets one body's grid may hold; a larger body gets bigger buckets.
+constexpr long long kMaxTriBuckets = 1LL << 24;
+
+/// @brief Bin a body's placed-pose lattice triangles into its bucket grid
+/// (once, on the first surface-force read).
+void buildTriGrid(foilcfd_sim* sim, Body& b) {
+    if (b.dGridStart) return;
+    const std::size_t nt = b.latTris.size() / 9;
+    if (nt == 0 || nt > 0x7fffffffULL) raise(FOILCFD_ERR_GEOMETRY, "the body has no usable triangles");
+    double lo[3] = {1e300, 1e300, 1e300}, hi[3] = {-1e300, -1e300, -1e300};
+    for (std::size_t i = 0; i < b.latTris.size(); i += 3)
+        for (int k = 0; k < 3; ++k) {
+            lo[k] = std::min(lo[k], static_cast<double>(b.latTris[i + k]));
+            hi[k] = std::max(hi[k], static_cast<double>(b.latTris[i + k]));
+        }
+    float bucket = kTriBucket;
+    int n[3];
+    for (;;) {
+        long long total = 1;
+        for (int k = 0; k < 3; ++k) {
+            n[k] = static_cast<int>(std::ceil((hi[k] - lo[k]) / bucket)) + 3;
+            total *= n[k];
+        }
+        if (total <= kMaxTriBuckets) break;
+        bucket *= 2.0f;
+    }
+    lib::TriGridView& g = b.grid;
+    g.bucket = bucket;
+    for (int k = 0; k < 3; ++k) { g.origin[k] = static_cast<float>(lo[k] - bucket); g.n[k] = n[k]; }
+    const long long nb = static_cast<long long>(n[0]) * n[1] * n[2];
+    // Bucket range of each triangle's bounding box, counted then filled.
+    auto range = [&](std::size_t t, int r0[3], int r1[3]) {
+        for (int k = 0; k < 3; ++k) {
+            float mn = 3.4e38f, mx = -3.4e38f;
+            for (int v = 0; v < 3; ++v) {
+                mn = std::min(mn, b.latTris[9 * t + 3 * v + k]);
+                mx = std::max(mx, b.latTris[9 * t + 3 * v + k]);
+            }
+            r0[k] = std::clamp(static_cast<int>(std::floor((mn - g.origin[k]) / bucket)), 0, n[k] - 1);
+            r1[k] = std::clamp(static_cast<int>(std::floor((mx - g.origin[k]) / bucket)), 0, n[k] - 1);
+        }
+    };
+    std::vector<int> start(static_cast<std::size_t>(nb) + 1, 0);
+    long long entries = 0;
+    for (std::size_t t = 0; t < nt; ++t) {
+        int r0[3], r1[3];
+        range(t, r0, r1);
+        for (int z = r0[2]; z <= r1[2]; ++z)
+            for (int y = r0[1]; y <= r1[1]; ++y)
+                for (int x = r0[0]; x <= r1[0]; ++x) {
+                    ++start[static_cast<std::size_t>(x + static_cast<long long>(n[0]) * (y + static_cast<long long>(n[1]) * z)) + 1];
+                    ++entries;
+                }
+    }
+    if (entries > 0x7fffffffLL) raise(FOILCFD_ERR_GEOMETRY, "the body's triangle grid is too large");
+    for (long long i = 0; i < nb; ++i) start[static_cast<std::size_t>(i) + 1] += start[static_cast<std::size_t>(i)];
+    std::vector<int> fill(start.begin(), start.end() - 1);
+    std::vector<int> ids(static_cast<std::size_t>(entries));
+    for (std::size_t t = 0; t < nt; ++t) {
+        int r0[3], r1[3];
+        range(t, r0, r1);
+        for (int z = r0[2]; z <= r1[2]; ++z)
+            for (int y = r0[1]; y <= r1[1]; ++y)
+                for (int x = r0[0]; x <= r1[0]; ++x)
+                    ids[static_cast<std::size_t>(fill[static_cast<std::size_t>(x + static_cast<long long>(n[0]) * (y + static_cast<long long>(n[1]) * z))]++)] =
+                        static_cast<int>(t);
+    }
+    devAlloc(&b.dGridStart, start.size(), "triangle grid");
+    devAlloc(&b.dGridIds, std::max<std::size_t>(ids.size(), 1), "triangle grid");
+    devAlloc(&b.dTriForce, nt * 3, "surface forces");
+    devAlloc(&b.dTriForcePre, nt * 3, "surface forces");
+    devAlloc(&b.dMiss, 2, "surface force counter");
+    cudaCheck(cudaMemcpyAsync(b.dGridStart, start.data(), start.size() * sizeof(int),
+                              cudaMemcpyHostToDevice, sim->stream), "triangle grid upload");
+    if (!ids.empty())
+        cudaCheck(cudaMemcpyAsync(b.dGridIds, ids.data(), ids.size() * sizeof(int),
+                                  cudaMemcpyHostToDevice, sim->stream), "triangle grid upload");
+    cudaCheck(cudaStreamSynchronize(sim->stream), "triangle grid upload");
+    g.tris = b.dTris;
+    g.start = b.dGridStart;
+    g.ids = b.dGridIds;
+}
+
+/// @brief One surface-force snapshot of body @p bi on the current
+/// populations into @p out (zeroed by the wrapper), links taken back to the
+/// placed pose by the body's current angle.
+void surfaceSnapshot(foilcfd_sim* sim, std::size_t bi, float* out, unsigned long long* miss) {
+    Body& b = sim->bodies[bi];
+    lib::RigidMap back;
+    if (b.rotor && b.angle != 0.0) {
+        const M3 r = axisAngle(b.axisT, -b.angle);
+        for (int i = 0; i < 9; ++i) back.r[i] = static_cast<float>(r[i]);
+    }
+    for (int k = 0; k < 3; ++k) back.pivot[k] = static_cast<float>(b.pointL[k]);
+    const bool uw = sim->moving, ut = sim->wallModel;
+    cudaCheck(lib::launchSurfaceForces(sim->solver->latticeView(), sim->dOwner,
+                                       uw ? sim->dUw[0] : nullptr, uw ? sim->dUw[1] : nullptr,
+                                       uw ? sim->dUw[2] : nullptr, ut ? sim->dUt[0] : nullptr,
+                                       ut ? sim->dUt[1] : nullptr, ut ? sim->dUt[2] : nullptr,
+                                       sim->periodicZ, static_cast<std::uint8_t>(bi + 1), back, b.grid,
+                                       out, static_cast<std::int64_t>(b.world.size() / 9), miss,
+                                       sim->stream),
+              "surface forces");
+}
+
+/// @brief The end-of-call pair, first half: loads and armed surface forces
+/// on the populations of the step before the call's last.
+void measurePre(foilcfd_sim* sim) {
+    reduceLoads(sim, sim->dLoadsPre);
+    for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi)
+        if (sim->bodies[bi].surfaceArmed)
+            surfaceSnapshot(sim, bi, sim->bodies[bi].dTriForcePre, sim->bodies[bi].dMiss);
+}
+
+/// @brief The end-of-call pair, second half, after the last step.
+void measurePost(foilcfd_sim* sim) {
+    reduceLoads(sim, sim->dLoads);
+    for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
+        Body& b = sim->bodies[bi];
+        if (!b.surfaceArmed) continue;
+        surfaceSnapshot(sim, bi, b.dTriForce, b.dMiss + 1);
+        b.surfaceStep = sim->steps;
+    }
+    sim->pairStep = sim->steps;
 }
 
 /// @brief Moment point of a body in the world frame (what the kernel used).
@@ -840,6 +1369,7 @@ FOILCFD_API void foilcfd_config_defaults(foilcfd_config* config) {
     config->lattice_speed = 0.0;
     config->reference_speed_ms = 0.0;
     config->device_index = -1;
+    config->wall_treatment = FOILCFD_WALLS_MODELLED;
 }
 
 FOILCFD_API foilcfd_status foilcfd_create(const foilcfd_config* config, foilcfd_sim** out) {
@@ -871,6 +1401,9 @@ FOILCFD_API foilcfd_status foilcfd_create(const foilcfd_config* config, foilcfd_
             raise(FOILCFD_ERR_INVALID_ARGUMENT, "side_walls must be FOILCFD_SIDES_SLIP or FOILCFD_SIDES_PERIODIC");
         if (!(c.lattice_speed >= 0.0) || c.lattice_speed > kMaxULat)
             raise(FOILCFD_ERR_INVALID_ARGUMENT, "lattice_speed must be 0 (default) or up to 0.12");
+        if (c.wall_treatment != FOILCFD_WALLS_MODELLED && c.wall_treatment != FOILCFD_WALLS_BOUNCE_BACK)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "wall_treatment must be FOILCFD_WALLS_MODELLED or FOILCFD_WALLS_BOUNCE_BACK");
 
         // ---- device selection: UUID first, then the ordinal ----
         int count = 0;
@@ -901,6 +1434,7 @@ FOILCFD_API foilcfd_status foilcfd_create(const foilcfd_config* config, foilcfd_
         auto sim = std::make_unique<foilcfd_sim>();
         sim->cfg = c;
         sim->nuPhys = nu;
+        sim->wallModel = (c.wall_treatment == FOILCFD_WALLS_MODELLED);
         sim->device = device;
         sim->deviceName = prop.name;
         *out = sim.release();
@@ -959,9 +1493,28 @@ FOILCFD_API foilcfd_status foilcfd_set_ground(foilcfd_sim* sim, std::int32_t ena
                                               const double velocity_ms[3]) {
     if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
     return guarded(sim, [&] {
-        requireUnbuilt(sim, "setting the ground");
         if (velocity_ms && !finite3(velocity_ms))
             raise(FOILCFD_ERR_INVALID_ARGUMENT, "ground velocity must be 3 finite numbers");
+        if (sim->built) {
+            // After the build only the speed may change (the ground layer is
+            // part of the grid): tangential, and within the reference speed.
+            if ((enabled != 0) != sim->groundOn)
+                raise(FOILCFD_ERR_STATE, "the ground cannot be switched on or off after the first step");
+            if (!sim->groundOn) return;
+            V3 t = mul(sim->R, velocity_ms ? v3(velocity_ms) : V3{0, 0, 0});
+            const double n = norm(t);
+            if (std::fabs(t[1]) > 1e-6 * std::max(n, 1e-12) + 1e-12)
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, "the ground velocity must lie in the ground plane (no vertical part)");
+            t[1] = 0.0;
+            if (n > sim->uRef * (1.0 + 1e-9))
+                raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                      "the ground speed passes the reference speed the time step was built for");
+            lib::OwnerMotion& m = sim->hMotion[lib::kMaxBodies];
+            for (int k = 0; k < 3; ++k) m.vel[k] = sim->sc.velocityToLattice(static_cast<float>(t[k]));
+            sim->groundW = velocity_ms ? v3(velocity_ms) : V3{0, 0, 0};
+            uploadMotion(sim);
+            return;
+        }
         sim->groundOn = enabled != 0;
         sim->groundW = velocity_ms ? v3(velocity_ms) : V3{0, 0, 0};
     });
@@ -1012,7 +1565,12 @@ FOILCFD_API foilcfd_status foilcfd_step(foilcfd_sim* sim, std::int64_t steps) {
             // read straight after a swap would measure the swap, not the
             // flow. Deferring it means every read follows at least one step
             // on the geometry it reports.
-            if (hasRotors && sim->sinceRevox >= sim->revoxEvery) {
+            // The call's last step is measured on both sides (refreshLoads);
+            // a re-voxelization or wall-model update due right before it
+            // waits one step, so both halves of the pair see one geometry
+            // and one slip field.
+            const bool last = remaining == 1;
+            if (hasRotors && sim->sinceRevox >= sim->revoxEvery && !last) {
                 revoxelize(sim);
                 sim->sinceRevox = 0;
             }
@@ -1024,16 +1582,34 @@ FOILCFD_API foilcfd_status foilcfd_step(foilcfd_sim* sim, std::int64_t steps) {
                                                   sim->periodicZ, sim->dUw[0], sim->dUw[1], sim->dUw[2],
                                                   sim->stream),
                           "wall velocity");
+                if (sim->wallModel) {
+                    // Every cell starts from the wall's own velocity (cells
+                    // that left the list lose their old slip); the update
+                    // below puts the slip back on the listed ones at once.
+                    for (int c = 0; c < 3; ++c)
+                        cudaCheck(cudaMemcpyAsync(sim->dUt[c], sim->dUw[c],
+                                                  static_cast<std::size_t>(sim->dims.cellCount())
+                                                      * sizeof(std::uint16_t),
+                                                  cudaMemcpyDeviceToDevice, sim->stream),
+                                  "wall slip reset");
+                    sim->sinceWallModel = kWallModelEvery;
+                }
                 sim->slipFactor = f;
                 sim->slipDirty = false;
             }
+            // The wall model refreshes u_tau and the slip on its cadence, on
+            // the populations the last batch left.
+            if (sim->wallModel && sim->sinceWallModel >= kWallModelEvery && !last) wallUpdate(sim);
             // Batch length: short while ramping (the wall speed tracks the
             // ramp), never past the next rotor update, bounded for watchdog
             // cadence.
             std::int64_t k = std::min<std::int64_t>(remaining, 4096);
             if (sim->moving && sim->steps < rampEnd(sim)) k = std::min<std::int64_t>(k, 8);
             if (hasRotors) k = std::min<std::int64_t>(k, sim->revoxEvery - sim->sinceRevox);
+            if (sim->wallModel) k = std::min<std::int64_t>(k, kWallModelEvery - sim->sinceWallModel);
+            if (remaining > 1) k = std::min<std::int64_t>(k, remaining - 1); // the last runs alone
             k = std::max<std::int64_t>(k, 1);
+            if (last) measurePre(sim);
             cudaCheck(sim->solver->stepN(static_cast<int>(k)), "solver step");
             if (hasRotors) {
                 const double turned = rampSum(sim, sim->steps, k);
@@ -1042,8 +1618,10 @@ FOILCFD_API foilcfd_status foilcfd_step(foilcfd_sim* sim, std::int64_t steps) {
             }
             sim->steps += k;
             sim->sinceRevox += k;
+            sim->sinceWallModel += k;
             remaining -= k;
             done += k;
+            if (last) measurePost(sim);
             if (sim->solver->nanDetected()) break;
         }
         cudaCheck(sim->solver->syncReadbacks(), "solver step");
@@ -1086,6 +1664,21 @@ FOILCFD_API foilcfd_status foilcfd_get_info(foilcfd_sim* sim, foilcfd_info* out)
         out->reference_length_m = sim->refLen;
         out->mlups = sim->mlups;
         out->ramping = sim->steps < rampEnd(sim) ? 1 : 0;
+        out->wall_treatment = sim->wallModel ? FOILCFD_WALLS_MODELLED : FOILCFD_WALLS_BOUNCE_BACK;
+        if (sim->wallModel && sim->wm.dStats) {
+            out->wall_model_cells = sim->wm.count;
+            WallModelDeviceStats st{};
+            cudaCheck(cudaMemcpyAsync(&st, sim->wm.dStats, sizeof(st), cudaMemcpyDeviceToHost, sim->stream),
+                      "wall model stats");
+            cudaCheck(cudaStreamSynchronize(sim->stream), "wall model stats");
+            out->wall_model_active = st.activeCells;
+            if (st.activeCells > 0) {
+                float maxY = 0.0f;
+                std::memcpy(&maxY, &st.maxYplusBits, sizeof(maxY));
+                out->wall_yplus_mean = st.sumYplus / static_cast<double>(st.activeCells);
+                out->wall_yplus_max = maxY;
+            }
+        }
     });
 }
 
@@ -1207,6 +1800,112 @@ FOILCFD_API foilcfd_status foilcfd_read_field(foilcfd_sim* sim, foilcfd_field fi
         } else {
             std::memcpy(out, host.data(), cells * sizeof(float));
         }
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_set_inflow_speed(foilcfd_sim* sim, double speed_ms) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        if (!std::isfinite(speed_ms) || speed_ms < 0.0)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "the inflow speed must be a number of 0 or more");
+        if (!sim->built) {
+            // Before the build the speed rescales the configured inflow.
+            const V3 u = v3(sim->cfg.inflow_ms);
+            const double n = norm(u);
+            if (!(n > 0.0)) {
+                if (speed_ms > 0.0)
+                    raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                          "the configured inflow is zero, so it has no direction to set a speed along");
+                return;
+            }
+            for (int k = 0; k < 3; ++k) sim->cfg.inflow_ms[k] = u[k] * speed_ms / n;
+            return;
+        }
+        if (speed_ms > sim->uRef * (1.0 + 1e-9))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "the inflow speed " + std::to_string(speed_ms) + " m/s passes the reference speed "
+                      + std::to_string(sim->uRef) + " m/s the time step was built for");
+        const float uLat = sim->sc.velocityToLattice(static_cast<float>(speed_ms));
+        sim->solver->setInletSpeed(uLat);
+        sim->sc.u_lat = uLat;
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_set_rotor_speed(foilcfd_sim* sim, std::int32_t body, double omega_rads) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        Body& b = bodyAt(sim, body);
+        if (!b.rotor) raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body) + " is not a rotor");
+        if (!std::isfinite(omega_rads)) raise(FOILCFD_ERR_INVALID_ARGUMENT, "omega must be a finite number");
+        if (!sim->built) {
+            b.omega = omega_rads; // before the build this is the build speed
+            return;
+        }
+        if (std::fabs(omega_rads) > b.omegaBuild * (1.0 + 1e-9))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "omega " + std::to_string(omega_rads) + " rad/s passes the " + std::to_string(b.omegaBuild)
+                      + " rad/s this rotor was built for (give the top speed to foilcfd_set_rotor)");
+        b.omega = omega_rads;
+        b.omegaLat = sim->sc.angularVelocityToLattice(omega_rads);
+        lib::OwnerMotion& m = sim->hMotion[static_cast<std::size_t>(body)];
+        for (int k = 0; k < 3; ++k) m.omega[k] = static_cast<float>(b.axisT[k] * b.omegaLat);
+        uploadMotion(sim);
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_get_triangles(foilcfd_sim* sim, std::int32_t body, float* out,
+                                                 size_t out_count) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        const Body& b = bodyAt(sim, body);
+        if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
+        if (out_count < b.world.size())
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "out holds " + std::to_string(out_count) + " floats, "
+                                                    + std::to_string(b.world.size()) + " are needed");
+        std::memcpy(out, b.world.data(), b.world.size() * sizeof(float));
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_get_surface_forces(foilcfd_sim* sim, std::int32_t body, double* out,
+                                                      size_t out_count, std::int64_t* unmapped_links) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        if (unmapped_links) *unmapped_links = 0;
+        Body& b = bodyAt(sim, body);
+        if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
+        if (!sim->built) raise(FOILCFD_ERR_STATE, "no surface forces before the first step");
+        const std::size_t nt = b.world.size() / 9;
+        if (out_count < nt * 3)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "out holds " + std::to_string(out_count) + " doubles, "
+                                                    + std::to_string(nt * 3) + " are needed");
+        buildTriGrid(sim, b);
+        // Armed from the first call on: every foilcfd_step then ends with a
+        // snapshot before and after its last step (see refreshLoads for why
+        // one step is not a load). The first call has only the present.
+        const auto bi = static_cast<std::size_t>(body);
+        const bool pair = b.surfaceArmed && b.surfaceStep == sim->steps;
+        b.surfaceArmed = true;
+        if (!pair) surfaceSnapshot(sim, bi, b.dTriForce, b.dMiss + 1);
+        std::vector<float> h(nt * 3), hp(pair ? nt * 3 : 0);
+        unsigned long long miss[2] = {0, 0};
+        cudaCheck(cudaMemcpyAsync(h.data(), b.dTriForce, h.size() * sizeof(float), cudaMemcpyDeviceToHost,
+                                  sim->stream), "surface force readback");
+        if (pair)
+            cudaCheck(cudaMemcpyAsync(hp.data(), b.dTriForcePre, hp.size() * sizeof(float),
+                                      cudaMemcpyDeviceToHost, sim->stream), "surface force readback");
+        cudaCheck(cudaMemcpyAsync(miss, b.dMiss, sizeof(miss), cudaMemcpyDeviceToHost, sim->stream),
+                  "surface force readback");
+        cudaCheck(cudaStreamSynchronize(sim->stream), "surface forces");
+        if (pair)
+            for (std::size_t i = 0; i < h.size(); ++i) h[i] = 0.5f * (h[i] + hp[i]);
+        const double rho = sim->cfg.air_density_kgm3;
+        for (std::size_t t = 0; t < nt; ++t) {
+            V3 F{};
+            for (int k = 0; k < 3; ++k) F[k] = sim->sc.forceToPhysical(h[3 * t + k], rho);
+            const V3 Fw = mulT(sim->R, F);
+            for (int k = 0; k < 3; ++k) out[3 * t + k] = Fw[k];
+        }
+        if (unmapped_links) *unmapped_links = static_cast<std::int64_t>(pair ? std::max(miss[0], miss[1]) : miss[1]);
     });
 }
 

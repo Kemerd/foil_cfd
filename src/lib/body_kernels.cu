@@ -81,6 +81,119 @@ __device__ __forceinline__ float halfAt(const std::uint16_t* p, long long i) {
     return p ? __half2float(__ushort_as_half(p[i])) : 0.0f;
 }
 
+/// @brief One fluid cell's wall velocities as the step used them.
+struct CellWall {
+    float ux = 0.0f, uy = 0.0f, uz = 0.0f; ///< The wall's own velocity.
+    float tx = 0.0f, ty = 0.0f, tz = 0.0f; ///< rho_w * (wall + modelled slip).
+};
+
+/// @brief The wall's own velocity at @p cell and the total its Ladd term
+/// read. The total equals the own velocity unless the wall model added its
+/// slip (it then carries the modelled shear), and is scaled by the cell's
+/// own density, the sum of this buffer's populations at the cell, exactly
+/// what the next pull multiplies by (LBMSolver::setWallNumerics).
+__device__ __forceinline__ CellWall cellWall(const FPop* __restrict__ f,
+                                             long long ncellsPad, long long pc,
+                                             long long cell,
+                                             const std::uint16_t* uwx,
+                                             const std::uint16_t* uwy,
+                                             const std::uint16_t* uwz,
+                                             const std::uint16_t* utx,
+                                             const std::uint16_t* uty,
+                                             const std::uint16_t* utz) {
+    CellWall w;
+    w.ux = halfAt(uwx, cell); w.uy = halfAt(uwy, cell); w.uz = halfAt(uwz, cell);
+    const bool split = utx && uty && utz;
+    w.tx = split ? halfAt(utx, cell) : w.ux;
+    w.ty = split ? halfAt(uty, cell) : w.uy;
+    w.tz = split ? halfAt(utz, cell) : w.uz;
+    // Read only where a wall velocity exists (most wall cells sit still).
+    if (w.tx != 0.0f || w.ty != 0.0f || w.tz != 0.0f) {
+        float rw = 0.0f;
+        for (int k = 0; k < kQ; ++k)
+            rw += load_f(f, static_cast<long long>(k) * ncellsPad + pc);
+        rw = fmaxf(rw, 0.05f);
+        w.tx *= rw; w.ty *= rw; w.tz *= rw;
+    }
+    return w;
+}
+
+/// @brief Gauge, Galilean-invariant momentum one wall link carries off the
+/// wall per step (Wen et al. 2014):
+///   dP = c (2 (f - w) - k) - u_w k,   k = 6 w (c . u_t),
+/// measured against the fluid at rest (f -> f - w, rho0 = 1): the reference
+/// pressure rho0 cs^2 pushes on every wall link, sums to zero over a closed
+/// body, but not over an open surface such as the ground layer, a body cut
+/// by the domain edge, or the floor ends at the inlet and outlet. Gauge
+/// pressure is what a load means, so the constant is taken out link by
+/// link. k is the Ladd term the step actually used (u_t: wall + slip, so the
+/// modelled wall shear is in the exchange) while the Galilean term keeps the
+/// wall's physical velocity: Wen's correction is -u_w (f_q - f_q~) and
+/// f_q - f_q~ = k.
+/// @param fq Post-collision population of direction q leaving toward the wall.
+__device__ __forceinline__ void linkMomentum(int q, float fq, const CellWall& w,
+                                             float& px, float& py, float& pz) {
+    const float k  = 6.0f * c_w[q] * (c_cx[q] * w.tx + c_cy[q] * w.ty + c_cz[q] * w.tz);
+    const float fg = 2.0f * (fq - c_w[q]) - k;
+    px = c_cx[q] * fg - w.ux * k;
+    py = c_cy[q] * fg - w.uy * k;
+    pz = c_cz[q] * fg - w.uz * k;
+}
+
+/// @brief Closest point on triangle (a, b, c) to p, squared distance
+/// (Ericson, Real-Time Collision Detection, 5.1.5).
+__device__ float pointTriDist2(const float* t, float px, float py, float pz) {
+    const float ax = t[0], ay = t[1], az = t[2];
+    const float abx = t[3] - ax, aby = t[4] - ay, abz = t[5] - az;
+    const float acx = t[6] - ax, acy = t[7] - ay, acz = t[8] - az;
+    const float apx = px - ax, apy = py - ay, apz = pz - az;
+    float qx, qy, qz;
+    const float d1 = abx * apx + aby * apy + abz * apz;
+    const float d2 = acx * apx + acy * apy + acz * apz;
+    if (d1 <= 0.0f && d2 <= 0.0f) { qx = ax; qy = ay; qz = az; }
+    else {
+        const float bpx = px - t[3], bpy = py - t[4], bpz = pz - t[5];
+        const float d3 = abx * bpx + aby * bpy + abz * bpz;
+        const float d4 = acx * bpx + acy * bpy + acz * bpz;
+        if (d3 >= 0.0f && d4 <= d3) { qx = t[3]; qy = t[4]; qz = t[5]; }
+        else {
+            const float vc = d1 * d4 - d3 * d2;
+            if (vc <= 0.0f && d1 >= 0.0f && d3 <= 0.0f) {
+                const float v = d1 / (d1 - d3);
+                qx = ax + v * abx; qy = ay + v * aby; qz = az + v * abz;
+            } else {
+                const float cpx = px - t[6], cpy = py - t[7], cpz = pz - t[8];
+                const float d5 = abx * cpx + aby * cpy + abz * cpz;
+                const float d6 = acx * cpx + acy * cpy + acz * cpz;
+                if (d6 >= 0.0f && d5 <= d6) { qx = t[6]; qy = t[7]; qz = t[8]; }
+                else {
+                    const float vb = d5 * d2 - d1 * d6;
+                    if (vb <= 0.0f && d2 >= 0.0f && d6 <= 0.0f) {
+                        const float w = d2 / (d2 - d6);
+                        qx = ax + w * acx; qy = ay + w * acy; qz = az + w * acz;
+                    } else {
+                        const float va = d3 * d6 - d5 * d4;
+                        if (va <= 0.0f && (d4 - d3) >= 0.0f && (d5 - d6) >= 0.0f) {
+                            const float w = (d4 - d3) / ((d4 - d3) + (d5 - d6));
+                            qx = t[3] + w * (t[6] - t[3]);
+                            qy = t[4] + w * (t[7] - t[4]);
+                            qz = t[5] + w * (t[8] - t[5]);
+                        } else {
+                            const float den = 1.0f / fmaxf(va + vb + vc, 1e-30f);
+                            const float v = vb * den, w = vc * den;
+                            qx = ax + abx * v + acx * w;
+                            qy = ay + aby * v + acy * w;
+                            qz = az + abz * v + acz * w;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    const float dx = px - qx, dy = py - qy, dz = pz - qz;
+    return dx * dx + dy * dy + dz * dz;
+}
+
 // ===========================================================================
 // Rigid triangle map: v' = pivot + R (v - pivot) - shift. One thread per
 // vertex. The rotor path runs it every re-voxelization (a few thousand
@@ -192,6 +305,9 @@ __global__ void bodyLoadsKernel(const FPop* __restrict__ f,
                                 const std::uint16_t* __restrict__ uwx,
                                 const std::uint16_t* __restrict__ uwy,
                                 const std::uint16_t* __restrict__ uwz,
+                                const std::uint16_t* __restrict__ utx,
+                                const std::uint16_t* __restrict__ uty,
+                                const std::uint16_t* __restrict__ utz,
                                 const float* __restrict__ refs, GridDims dims,
                                 bool periodicZ, double* __restrict__ out) {
     __shared__ float acc[kLoadSlots * kLoadStride];
@@ -208,29 +324,17 @@ __global__ void bodyLoadsKernel(const FPop* __restrict__ f,
         const long long rem = cell - static_cast<long long>(z) * nxny;
         const int y = static_cast<int>(rem / dims.nx);
         const int x = static_cast<int>(rem - static_cast<long long>(y) * dims.nx);
-        // The cell's wall velocity (one per fluid cell, as the step used).
-        const float ux = halfAt(uwx, cell), uy = halfAt(uwy, cell), uz = halfAt(uwz, cell);
+        const CellWall w = cellWall(f, ncellsPad, cell + nxny, cell, uwx, uwy, uwz,
+                                    utx, uty, utz);
         for (int q = 1; q < kQ; ++q) {
             const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
                                           dims.nx, dims.ny, dims.nz, periodicZ);
             if (n < 0 || flagsPad[n + nxny] != kSolid) continue;
             const int slot = slotOf(ownerMap[n]);
             if (slot < 0) continue;
-            // Post-collision population leaving toward the wall.
-            const float fq = load_f(f, static_cast<long long>(q) * ncellsPad + cell + nxny);
-            // Ladd term and the Galilean-invariant exchange (Wen et al. 2014):
-            //   dP = c (2 f - k) - u_w k,  k = 6 w (c . u_w)
-            // measured against the fluid at rest (f -> f - w, rho0 = 1): the
-            // reference pressure rho0 cs^2 pushes on every wall link, sums to
-            // zero over a closed body, but not over an open surface such as
-            // the ground layer, a body cut by the domain edge, or the floor
-            // ends at the inlet and outlet. Gauge pressure is what a load
-            // means, so the constant is taken out link by link.
-            const float k  = 6.0f * c_w[q] * (c_cx[q] * ux + c_cy[q] * uy + c_cz[q] * uz);
-            const float fg = 2.0f * (fq - c_w[q]) - k;
-            const float px = c_cx[q] * fg - ux * k;
-            const float py = c_cy[q] * fg - uy * k;
-            const float pz = c_cz[q] * fg - uz * k;
+            float px, py, pz;
+            linkMomentum(q, load_f(f, static_cast<long long>(q) * ncellsPad + cell + nxny), w,
+                         px, py, pz);
             // Arm from the slot's reference point to the link midpoint.
             const float ax = x + 0.5f + 0.5f * c_cx[q] - refs[3 * slot + 0];
             const float ay = y + 0.5f + 0.5f * c_cy[q] - refs[3 * slot + 1];
@@ -253,6 +357,86 @@ __global__ void bodyLoadsKernel(const FPop* __restrict__ f,
         if (a[6] == 0.0f) continue;
         for (int k = 0; k < kLoadStride; ++k)
             atomicAdd(&out[s * kLoadStride + k], static_cast<double>(a[k]));
+    }
+}
+
+// ===========================================================================
+// Per-triangle surface forces: every wall link of one owner goes to the
+// triangle nearest its midpoint, taken back to the placed pose first.
+// ===========================================================================
+__global__ void surfaceForcesKernel(const FPop* __restrict__ f,
+                                    const std::uint8_t* __restrict__ flagsPad,
+                                    const std::uint8_t* __restrict__ ownerMap,
+                                    const std::uint16_t* __restrict__ uwx,
+                                    const std::uint16_t* __restrict__ uwy,
+                                    const std::uint16_t* __restrict__ uwz,
+                                    const std::uint16_t* __restrict__ utx,
+                                    const std::uint16_t* __restrict__ uty,
+                                    const std::uint16_t* __restrict__ utz,
+                                    GridDims dims, bool periodicZ, std::uint8_t owner,
+                                    RigidMap back, TriGridView g,
+                                    float* __restrict__ out,
+                                    unsigned long long* __restrict__ unmapped) {
+    const long long cell = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long ncells = cellsOf(dims);
+    if (cell >= ncells) return;
+    const long long nxny = static_cast<long long>(dims.nx) * dims.ny;
+    if (flagsPad[cell + nxny] != kFluid) return;
+    const long long ncellsPad = static_cast<long long>(dims.nx) * dims.ny * (dims.nz + 2);
+    const int z = static_cast<int>(cell / nxny);
+    const long long rem = cell - static_cast<long long>(z) * nxny;
+    const int y = static_cast<int>(rem / dims.nx);
+    const int x = static_cast<int>(rem - static_cast<long long>(y) * dims.nx);
+    bool loaded = false;
+    CellWall w;
+    for (int q = 1; q < kQ; ++q) {
+        const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
+                                      dims.nx, dims.ny, dims.nz, periodicZ);
+        if (n < 0 || flagsPad[n + nxny] != kSolid || ownerMap[n] != owner) continue;
+        if (!loaded) {
+            w = cellWall(f, ncellsPad, cell + nxny, cell, uwx, uwy, uwz, utx, uty, utz);
+            loaded = true;
+        }
+        float px, py, pz;
+        linkMomentum(q, load_f(f, static_cast<long long>(q) * ncellsPad + cell + nxny), w,
+                     px, py, pz);
+        // Link midpoint and force, back to the placed pose: v' = pivot + R (v - pivot).
+        const float mx = x + 0.5f + 0.5f * c_cx[q] - back.pivot[0];
+        const float my = y + 0.5f + 0.5f * c_cy[q] - back.pivot[1];
+        const float mz = z + 0.5f + 0.5f * c_cz[q] - back.pivot[2];
+        const float* r = back.r;
+        const float bx = back.pivot[0] + r[0] * mx + r[1] * my + r[2] * mz;
+        const float by = back.pivot[1] + r[3] * mx + r[4] * my + r[5] * mz;
+        const float bz = back.pivot[2] + r[6] * mx + r[7] * my + r[8] * mz;
+        const float fx = r[0] * px + r[1] * py + r[2] * pz;
+        const float fy = r[3] * px + r[4] * py + r[5] * pz;
+        const float fz = r[6] * px + r[7] * py + r[8] * pz;
+        // Nearest triangle among the buckets around the midpoint's bucket.
+        const int gx = static_cast<int>(floorf((bx - g.origin[0]) / g.bucket));
+        const int gy = static_cast<int>(floorf((by - g.origin[1]) / g.bucket));
+        const int gz = static_cast<int>(floorf((bz - g.origin[2]) / g.bucket));
+        int best = -1;
+        float bestD = 3.4e38f;
+        for (int dz = -1; dz <= 1; ++dz)
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx) {
+                    const int cx = gx + dx, cy = gy + dy, cz = gz + dz;
+                    if (cx < 0 || cy < 0 || cz < 0 || cx >= g.n[0] || cy >= g.n[1] || cz >= g.n[2])
+                        continue;
+                    const long long bkt = cx + static_cast<long long>(g.n[0]) * (cy + static_cast<long long>(g.n[1]) * cz);
+                    for (int i = g.start[bkt]; i < g.start[bkt + 1]; ++i) {
+                        const int t = g.ids[i];
+                        const float d = pointTriDist2(g.tris + 9LL * t, bx, by, bz);
+                        if (d < bestD || (d == bestD && t < best)) { bestD = d; best = t; }
+                    }
+                }
+        if (best < 0) {
+            atomicAdd(unmapped, 1ULL);
+            continue;
+        }
+        atomicAdd(&out[3LL * best + 0], fx);
+        atomicAdd(&out[3LL * best + 1], fy);
+        atomicAdd(&out[3LL * best + 2], fz);
     }
 }
 
@@ -332,8 +516,10 @@ cudaError_t launchWallVelocity(const std::uint8_t* flags,
 cudaError_t launchBodyLoads(DeviceLatticeView lattice,
                             const std::uint8_t* ownerMap,
                             const std::uint16_t* uwx, const std::uint16_t* uwy,
-                            const std::uint16_t* uwz, const float* refs,
-                            bool periodicZ, double* out, cudaStream_t stream) {
+                            const std::uint16_t* uwz, const std::uint16_t* utx,
+                            const std::uint16_t* uty, const std::uint16_t* utz,
+                            const float* refs, bool periodicZ, double* out,
+                            cudaStream_t stream) {
     if (!lattice.f || !lattice.flags || !ownerMap || !refs || !out
         || lattice.dims.cellCount() <= 0)
         return cudaErrorInvalidValue;
@@ -342,8 +528,31 @@ cudaError_t launchBodyLoads(DeviceLatticeView lattice,
         err != cudaSuccess)
         return err;
     bodyLoadsKernel<<<blocksFor(lattice.dims.cellCount()), kBlock, 0, stream>>>(
-        lattice.f, lattice.flags, ownerMap, uwx, uwy, uwz, refs, lattice.dims,
+        lattice.f, lattice.flags, ownerMap, uwx, uwy, uwz, utx, uty, utz, refs, lattice.dims,
         periodicZ, out);
+    return cudaGetLastError();
+}
+
+cudaError_t launchSurfaceForces(DeviceLatticeView lattice, const std::uint8_t* ownerMap,
+                                const std::uint16_t* uwx, const std::uint16_t* uwy,
+                                const std::uint16_t* uwz, const std::uint16_t* utx,
+                                const std::uint16_t* uty, const std::uint16_t* utz,
+                                bool periodicZ, std::uint8_t owner, RigidMap back,
+                                TriGridView grid, float* out, std::int64_t triangles,
+                                unsigned long long* unmapped, cudaStream_t stream) {
+    if (!lattice.f || !lattice.flags || !ownerMap || !out || !unmapped || triangles <= 0
+        || !grid.tris || !grid.start || !grid.ids || !(grid.bucket > 0.0f)
+        || lattice.dims.cellCount() <= 0)
+        return cudaErrorInvalidValue;
+    // The wrapper owns zeroing (one call = one snapshot).
+    if (auto err = cudaMemsetAsync(out, 0, sizeof(float) * 3 * static_cast<std::size_t>(triangles), stream);
+        err != cudaSuccess)
+        return err;
+    if (auto err = cudaMemsetAsync(unmapped, 0, sizeof(unsigned long long), stream); err != cudaSuccess)
+        return err;
+    surfaceForcesKernel<<<blocksFor(lattice.dims.cellCount()), kBlock, 0, stream>>>(
+        lattice.f, lattice.flags, ownerMap, uwx, uwy, uwz, utx, uty, utz, lattice.dims,
+        periodicZ, owner, back, grid, out, unmapped);
     return cudaGetLastError();
 }
 

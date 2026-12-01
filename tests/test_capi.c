@@ -17,6 +17,15 @@
  *   4. Rotor: a two-blade pitched paddle spun each way in still air must
  *      produce a torque that opposes the spin and a thrust along its axis,
  *      both reversing with the spin (the moving-body path end to end).
+ *   5. Real air (nu 1.5e-5) at millimetre cells, tau at its 0.5005 floor,
+ *      with the wall model: a floor running with the flow carries under a
+ *      fifth of the friction of the same floor at rest, and a cube at
+ *      Re 80000 has a drag coefficient in the band of a bluff cube.
+ *   6. Wall model on and off: reported, and a bad value refused.
+ *   7. Surface forces: per-triangle forces sum to the body's force, the
+ *      front face is pushed downstream, triangles come back placed.
+ *   8. Motion: inflow and ground speeds changed after the build follow
+ *      through, and speeds past what the build allows are refused.
  *
  * The geometry is generated here as binary STL in memory (exercising
  * foilcfd_add_stl_memory); no files are needed. Exit code 0 = pass.
@@ -236,6 +245,44 @@ static void test_cube(void) {
         printf("    cube cells %ld (12^3 = 1728)\n", solidCells);
         expect(solidCells > 1400 && solidCells < 2200, "solid mask holds the 12-cell cube");
     }
+
+    /* Surface forces: the first read arms the body, the next step call
+       measures its last two steps, and the triangles' sum is the force. */
+    printf("Surface forces (cube)\n");
+    {
+        float tri[12 * 9];
+        double sf[12 * 3], sum[3] = {0, 0, 0}, front = 0.0, err;
+        int64_t miss = -1;
+        int t, k;
+        expect(foilcfd_get_triangles(sim, body, tri, 9) == FOILCFD_ERR_INVALID_ARGUMENT,
+               "a short triangle buffer is refused");
+        CALL(sim, foilcfd_get_triangles(sim, body, tri, 12 * 9));
+        expect(fabs(tri[0] - (0.40 - 0.5 * side)) < 1e-5 && fabs(tri[1] - (0.5 * NY * dx - 0.5 * side)) < 1e-5,
+               "triangles come back in the placed pose");
+        CALL(sim, foilcfd_get_surface_forces(sim, body, sf, 12 * 3, &miss));
+        CALL(sim, foilcfd_step(sim, 50));
+        CALL(sim, foilcfd_get_loads(sim, body, &l));
+        CALL(sim, foilcfd_get_surface_forces(sim, body, sf, 12 * 3, &miss));
+        for (t = 0; t < 12; ++t) {
+            for (k = 0; k < 3; ++k) sum[k] += sf[3 * t + k];
+            /* the upstream face: all three vertices on its x plane */
+            if (tri[9 * t] < 0.40 - 0.4 * side && tri[9 * t + 3] < 0.40 - 0.4 * side
+                && tri[9 * t + 6] < 0.40 - 0.4 * side)
+                front += sf[3 * t];
+        }
+        err = sqrt((sum[0] - l.force_n[0]) * (sum[0] - l.force_n[0]) + (sum[1] - l.force_n[1]) * (sum[1] - l.force_n[1])
+                   + (sum[2] - l.force_n[2]) * (sum[2] - l.force_n[2]));
+        printf("    sum of triangles (%.5f, %.5f, %.5f) N against the body (%.5f, %.5f, %.5f) N, "
+               "front face %.5f N, %lld unmapped links\n",
+               sum[0], sum[1], sum[2], l.force_n[0], l.force_n[1], l.force_n[2], front, (long long)miss);
+        expect(err < 1e-3 * fabs(l.force_n[0]) + 1e-6, "the triangles' forces sum to the body's force");
+        expect(miss == 0, "every wall link found a triangle");
+        /* At Re 60 friction on the sides and the low base pressure carry
+           about half the drag; the front face's share is the rest. */
+        expect(front > 0.3 * l.force_n[0], "the front face is pushed downstream with a third of the drag or more");
+        expect(foilcfd_get_surface_forces(sim, body, sf, 3, &miss) == FOILCFD_ERR_INVALID_ARGUMENT,
+               "a short force buffer is refused");
+    }
 done:
     free(vel);
     free(solid);
@@ -246,32 +293,48 @@ done:
 /* ------------------------------------------------------------------------ */
 /* 3. Moving ground: friction at rest vs. running with the flow              */
 /* ------------------------------------------------------------------------ */
-static double ground_drag(double groundSpeed) {
+/* Mean floor drag [N] over 4 samples, 400 steps apart, after a warm-up.
+   nu, dx and the wall treatment set the regime; walls_out gets what the
+   library reports it ran, cells_out its wall-model cell count. */
+static double ground_drag_in(double groundSpeed, double nu, double dx, int warm, int every,
+                             int32_t walls, int32_t* walls_out, int32_t* cells_out) {
     foilcfd_config cfg;
     foilcfd_sim* sim = NULL;
     foilcfd_loads l;
+    foilcfd_info info;
     double v[3] = {0, 0, 0};
     double sum = 0.0;
     int i;
     foilcfd_config_defaults(&cfg);
     cfg.nx = 96; cfg.ny = 32; cfg.nz = 24;
-    cfg.cell_size_m = 0.01;
+    cfg.cell_size_m = dx;
     cfg.inflow_ms[0] = 10.0;
-    cfg.kinematic_viscosity_m2s = 2.0e-2; /* tau about 0.55: a laminar layer the grid resolves */
+    cfg.kinematic_viscosity_m2s = nu;
+    cfg.wall_treatment = walls;
     v[0] = groundSpeed;
     CALL(NULL, foilcfd_create(&cfg, &sim));
     CALL(sim, foilcfd_set_ground(sim, 1, v));
-    CALL(sim, foilcfd_step(sim, 2400));
+    CALL(sim, foilcfd_step(sim, warm));
     for (i = 0; i < 4; ++i) {
-        CALL(sim, foilcfd_step(sim, 100));
+        CALL(sim, foilcfd_step(sim, every));
         CALL(sim, foilcfd_get_loads(sim, FOILCFD_BODY_GROUND, &l));
         sum += l.force_n[0];
     }
+    memset(&info, 0, sizeof info);
+    info.struct_size = sizeof info;
+    CALL(sim, foilcfd_get_info(sim, &info));
+    if (walls_out) *walls_out = info.wall_treatment;
+    if (cells_out) *cells_out = info.wall_model_cells;
     foilcfd_destroy(sim);
     return sum / 4.0;
 done:
     foilcfd_destroy(sim);
     return NAN;
+}
+
+/* tau about 0.55: a laminar layer the grid resolves. */
+static double ground_drag(double groundSpeed) {
+    return ground_drag_in(groundSpeed, 2.0e-2, 0.01, 2400, 100, FOILCFD_WALLS_MODELLED, NULL, NULL);
 }
 
 static void test_ground(void) {
@@ -283,6 +346,102 @@ static void test_ground(void) {
     expect(isfinite(fixedDrag) && fixedDrag > 0.0, "a floor at rest is dragged downstream");
     expect(isfinite(movingDrag) && fabs(movingDrag) < 0.2 * fabs(fixedDrag),
            "a floor running with the flow carries under a fifth of that");
+}
+
+/* ------------------------------------------------------------------------ */
+/* 5. Real air at millimetre cells (the RC-car regime)                      */
+/* ------------------------------------------------------------------------ */
+static void test_air(void) {
+    double fixedDrag, movingDrag, fixedBB, movingBB;
+    int32_t walls = -1, cells = -1;
+    printf("Real air, 1 mm cells (nu 1.5e-5, tau at its floor)\n");
+    fixedDrag = ground_drag_in(0.0, 1.5e-5, 0.001, 3200, 400, FOILCFD_WALLS_MODELLED, &walls, &cells);
+    movingDrag = ground_drag_in(10.0, 1.5e-5, 0.001, 3200, 400, FOILCFD_WALLS_MODELLED, NULL, NULL);
+    printf("    wall model: floor drag at rest %.5f N, running with the flow %.5f N (%d wall cells)\n",
+           fixedDrag, movingDrag, (int)cells);
+    expect(walls == FOILCFD_WALLS_MODELLED && cells > 0, "the wall model ran, on the floor's cells");
+    expect(isfinite(fixedDrag) && fixedDrag > 0.0, "real air: a floor at rest is dragged downstream");
+    expect(isfinite(movingDrag) && fabs(movingDrag) < 0.2 * fabs(fixedDrag),
+           "real air: a floor running with the flow carries under a fifth of that");
+    fixedBB = ground_drag_in(0.0, 1.5e-5, 0.001, 3200, 400, FOILCFD_WALLS_BOUNCE_BACK, &walls, &cells);
+    movingBB = ground_drag_in(10.0, 1.5e-5, 0.001, 3200, 400, FOILCFD_WALLS_BOUNCE_BACK, NULL, NULL);
+    printf("    bounce-back: floor drag at rest %.5f N, running with the flow %.5f N\n", fixedBB, movingBB);
+    expect(walls == FOILCFD_WALLS_BOUNCE_BACK && cells == 0, "bounce-back ran when asked, with no wall-model cells");
+    expect(isfinite(fixedBB) && fixedBB > 0.0 && isfinite(movingBB) && fabs(movingBB) < 0.2 * fabs(fixedBB),
+           "bounce-back keeps the same ordering");
+}
+
+/* ------------------------------------------------------------------------ */
+/* 6. Wall treatment values                                                  */
+/* ------------------------------------------------------------------------ */
+static void test_walls(void) {
+    foilcfd_config cfg;
+    foilcfd_sim* sim = NULL;
+    printf("Wall treatment\n");
+    foilcfd_config_defaults(&cfg);
+    expect(cfg.wall_treatment == FOILCFD_WALLS_MODELLED, "the wall model is the default");
+    cfg.nx = 32; cfg.ny = 32; cfg.nz = 32;
+    cfg.inflow_ms[0] = 10.0;
+    cfg.wall_treatment = 7;
+    expect(foilcfd_create(&cfg, &sim) == FOILCFD_ERR_INVALID_ARGUMENT && sim == NULL,
+           "an unknown wall treatment is refused");
+}
+
+/* ------------------------------------------------------------------------ */
+/* 8. Motion after the build: the car-frame speed path                       */
+/* ------------------------------------------------------------------------ */
+static void test_motion(void) {
+    enum { NX = 96, NY = 32, NZ = 24 };
+    foilcfd_config cfg;
+    foilcfd_sim* sim = NULL;
+    foilcfd_loads l;
+    double g[3] = {10.0, 0, 0}, up = 0.0, drag = 0.0;
+    float* vel = NULL;
+    size_t k, n = 0;
+    int i;
+    printf("Motion after the build (inflow and ground at half speed)\n");
+    foilcfd_config_defaults(&cfg);
+    cfg.nx = NX; cfg.ny = NY; cfg.nz = NZ;
+    cfg.cell_size_m = 0.01;
+    cfg.inflow_ms[0] = 10.0;
+    cfg.kinematic_viscosity_m2s = 2.0e-2;
+    CALL(NULL, foilcfd_create(&cfg, &sim));
+    CALL(sim, foilcfd_set_ground(sim, 1, g));
+    CALL(sim, foilcfd_step(sim, 0));
+    expect(foilcfd_set_inflow_speed(sim, 15.0) == FOILCFD_ERR_INVALID_ARGUMENT,
+           "an inflow past the built reference speed is refused");
+    expect(foilcfd_set_inflow_speed(sim, -1.0) == FOILCFD_ERR_INVALID_ARGUMENT, "a negative speed is refused");
+    g[0] = 0.0; g[1] = 5.0;
+    expect(foilcfd_set_ground(sim, 1, g) == FOILCFD_ERR_INVALID_ARGUMENT, "a ground moving vertically is refused");
+    expect(foilcfd_set_ground(sim, 0, g) == FOILCFD_ERR_STATE, "the ground cannot be removed after the build");
+    g[0] = 5.0; g[1] = 0.0;
+    CALL(sim, foilcfd_set_inflow_speed(sim, 5.0));
+    CALL(sim, foilcfd_set_ground(sim, 1, g));
+    CALL(sim, foilcfd_step(sim, 4000));
+    for (i = 0; i < 4; ++i) {
+        CALL(sim, foilcfd_step(sim, 100));
+        CALL(sim, foilcfd_get_loads(sim, FOILCFD_BODY_GROUND, &l));
+        drag += l.force_n[0] / 4.0;
+    }
+    {
+        const int32_t slice[6] = {4, 0, 0, 5, NY, NZ};
+        vel = (float*)malloc((size_t)NY * NZ * 3 * sizeof(float));
+        if (!vel) { expect(0, "test buffers"); goto done; }
+        CALL(sim, foilcfd_read_field(sim, FOILCFD_FIELD_VELOCITY, slice, vel, (size_t)NY * NZ * 3));
+        for (k = 0; k < (size_t)NY * NZ; ++k) {
+            const size_t y = k % NY, z = k / NY;
+            if (y < 4 || y >= NY - 2 || z < 2 || z >= NZ - 2) continue;
+            up += vel[3 * k];
+            ++n;
+        }
+        up /= (double)n;
+    }
+    printf("    upstream u %.3f m/s, floor drag %.5f N\n", up, drag);
+    expect(fabs(up - 5.0) < 0.5, "the inflow runs at the new speed (within 10%)");
+    expect(isfinite(drag) && fabs(drag) < 0.1, "a floor matched to the new speed carries almost no drag");
+done:
+    free(vel);
+    foilcfd_destroy(sim);
 }
 
 /* ------------------------------------------------------------------------ */
@@ -337,6 +496,14 @@ static int rotor_run(double omega, double* thrust, double* torque, long long* re
         const double axis[3] = {1, 0, 0};
         CALL(sim, foilcfd_set_rotor(sim, body, axis, centre, omega, 0));
     }
+    CALL(sim, foilcfd_step(sim, 0));
+    if (omega > 0.0) {
+        expect(foilcfd_set_rotor_speed(sim, body, 2.0 * omega) == FOILCFD_ERR_INVALID_ARGUMENT,
+               "a rotor speed past the built one is refused");
+        expect(foilcfd_set_rotor_speed(sim, FOILCFD_BODY_GROUND, omega) == FOILCFD_ERR_INVALID_ARGUMENT,
+               "a rotor speed for the ground is refused");
+    }
+    CALL(sim, foilcfd_set_rotor_speed(sim, body, omega)); /* the built speed is accepted */
     CALL(sim, foilcfd_step(sim, 2000));
     for (i = 0; i < 10; ++i) {
         CALL(sim, foilcfd_step(sim, 100));
@@ -383,12 +550,80 @@ static void test_rotor(void) {
     expect(revPos > 100 && revNeg > 100, "the rotor was re-voxelized as it turned");
 }
 
+/* ------------------------------------------------------------------------ */
+/* 5b. Cube at Re 80000 in real air                                          */
+/* ------------------------------------------------------------------------ */
+/* The cube of test 2 in real air (nu 1.5e-5): Re = U side / nu = 80000,
+   tau at its floor, the wall model on its faces. A sharp-edged cube in free
+   stream has Cd about 1.05 at this Re, set by separation at the front edges,
+   so the grid does not have to resolve a boundary layer to get it. The
+   channel blocks side^2 / (NY NZ) of the section, 6.25 %, which raises the
+   measured value (the solid and wake blockage push the flow past the cube
+   faster). Samples run over flow-throughs 3 to 8. */
+static void test_cube_air(void) {
+    enum { NX = 128, NY = 48, NZ = 48, SAMPLES = 24, EVERY = 400 };
+    const double dx = 0.01, U = 10.0, side = 0.12, rho = 1.225;
+    foilcfd_config cfg;
+    foilcfd_sim* sim = NULL;
+    Stl stl;
+    foilcfd_transform tr;
+    foilcfd_loads l;
+    foilcfd_info info;
+    double fx[SAMPLES], mean, rel, cd;
+    int32_t body = -1;
+    int i;
+    printf("Cube at Re 80000 (real air, wall model)\n");
+    foilcfd_config_defaults(&cfg);
+    cfg.nx = NX; cfg.ny = NY; cfg.nz = NZ;
+    cfg.cell_size_m = dx;
+    cfg.inflow_ms[0] = U;
+    cfg.kinematic_viscosity_m2s = 1.5e-5;
+    stl_init(&stl, 12);
+    {
+        const double c[3] = {0, 0, 0}, h[3] = {0.5, 0.5, 0.5};
+        const double e[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        stl_box(&stl, c, e, h);
+    }
+    memset(&tr, 0, sizeof tr);
+    tr.scale = side;
+    tr.rotation_axis[1] = 1.0;
+    tr.translation_m[0] = 0.40;
+    tr.translation_m[1] = 0.5 * NY * dx;
+    tr.translation_m[2] = 0.5 * NZ * dx;
+    CALL(NULL, foilcfd_create(&cfg, &sim));
+    CALL(sim, foilcfd_add_stl_memory(sim, stl.data, stl.size, &tr, &body));
+    CALL(sim, foilcfd_step(sim, 4000));
+    for (i = 0; i < SAMPLES; ++i) {
+        CALL(sim, foilcfd_step(sim, EVERY));
+        CALL(sim, foilcfd_get_loads(sim, body, &l));
+        fx[i] = l.force_n[0];
+    }
+    memset(&info, 0, sizeof info);
+    info.struct_size = sizeof info;
+    CALL(sim, foilcfd_get_info(sim, &info));
+    stats(fx, 0, SAMPLES, &mean, &rel);
+    cd = mean / (0.5 * rho * U * U * side * side);
+    printf("    tau %.5f, Re %.0f (target %.0f), drag %.4f N, scatter %.1f%%, Cd %.3f at %.2f%% blockage, "
+           "wall y+ mean %.1f\n",
+           info.tau, info.reynolds_effective, info.reynolds_target, mean, 100.0 * rel, cd,
+           100.0 * side * side / (NY * dx * NZ * dx), info.wall_yplus_mean);
+    expect(isfinite(cd) && cd > 0.9 && cd < 1.4,
+           "Cd of a sharp cube at 6.25% blockage is in 0.9 .. 1.4 (free stream about 1.05)");
+done:
+    foilcfd_destroy(sim);
+    stl_free(&stl);
+}
+
 int main(void) {
     printf("%s\n", foilcfd_version_string());
     test_abi();
     test_cube();
     test_ground();
     test_rotor();
+    test_walls();
+    test_air();
+    test_cube_air();
+    test_motion();
     printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

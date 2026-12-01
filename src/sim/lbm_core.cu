@@ -383,7 +383,8 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
                                     float smagPrefactor, float uInlet,
                                     int writeMacro, WallSlipView slip,
                                     QLinkView qlink, StretchView stretch,
-                                    float tauRampMul, float outletRho) {
+                                    float tauRampMul, float outletRho,
+                                    int wallRhoLocal) {
     const long long cell =
         static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (cell >= ncells) return;
@@ -651,6 +652,19 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
                     uwy = __half2float(__ushort_as_half(slip.uwy[cell]));
                     uwz = __half2float(__ushort_as_half(slip.uwz[cell]));
                     uwLoaded = true;
+                    // StepParams::wallDensityLocal: rho_w is this cell's own
+                    // density (the sum of its post-collision populations, the
+                    // same buffer the pull reads), so a uniform flow at any
+                    // density is an exact fixed point of the moving wall.
+                    // Scaled into the velocity once; surface cells only.
+                    if (wallRhoLocal) {
+                        float rw = 0.0f;
+#pragma unroll
+                        for (int k = 0; k < kQ; ++k)
+                            rw += load_f(src, static_cast<long long>(k) * ncellsPad + pcell);
+                        rw = fmaxf(rw, 0.05f);
+                        uwx *= rw; uwy *= rw; uwz *= rw;
+                    }
                 }
                 fpop[q] += 6.0f * d_w[q]
                          * (d_cx[q] * uwx + d_cy[q] * uwy + d_cz[q] * uwz);
@@ -1157,6 +1171,14 @@ cudaError_t launchStreamCollide(DeviceLatticeView src, DeviceLatticeView dst,
     // code untouched: the <false,false,false> instantiation IS the original
     // kernel, and a disabled feature's if-constexpr block vanishes (zero cost).
     // Uniform/cascade callers pass no stretch view -> ISLBM=false -> unchanged.
+    // StepParams::oddTauMax: cap the TRT odd relaxation time. With the magic
+    // parameter fixed, tau- = 1/2 + Lambda/(tau+ - 1/2) grows without bound
+    // as tau+ nears 1/2 (375 at tau+ = 0.5005), so the odd modes a wall
+    // writes into the populations are left almost undamped; the cap lowers
+    // Lambda instead, to (tau+ - 1/2)(oddTauMax - 1/2), when that is smaller.
+    float lambda = params.magicLambda;
+    if (params.oddTauMax > 0.5f && params.tau > 0.5f)
+        lambda = fminf(lambda, (params.tau - 0.5f) * (params.oddTauMax - 0.5f));
     const bool wm = slip.active();
     const bool ql = qlink.active();
     const bool is = stretch.active();
@@ -1166,9 +1188,9 @@ cudaError_t launchStreamCollide(DeviceLatticeView src, DeviceLatticeView dst,
             <<<gridFor(ncells), kBlock, 0, stream>>>(
                 src.f, dst.f, src.flags, macroRho, macroU, macroV, macroW,
                 ncells, src.dims.paddedCellCount(), nxny, src.dims.nx,
-                params.tau, params.magicLambda, smagPre, params.uInlet,
+                params.tau, lambda, smagPre, params.uInlet,
                 wantMacro ? 1 : 0, slip, qlink, stretch, params.tauRampMul,
-                params.outletRho);
+                params.outletRho, params.wallDensityLocal ? 1 : 0);
     };
     using T = std::true_type;
     using F = std::false_type;

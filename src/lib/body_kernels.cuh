@@ -118,15 +118,53 @@ cudaError_t launchWallVelocity(const std::uint8_t* flags,
 /// where u_w is the cell's prescribed wall velocity; force and moment about
 /// the slot's reference point (arm to the link midpoint) are accumulated per
 /// owner into @p out (kLoadSlots * kLoadStride doubles, zeroed here).
+/// With the wall model on, the step bounced against u_t = u_w + slip; k is
+/// then taken from u_t (so the modelled wall shear is part of the load)
+/// and the Galilean term from u_w alone:
+///   dP = c_q (2 f_q - k) - u_w k,   k = 6 w_q rho_w (c_q . u_t),
+/// rho_w the cell's own density, as the step's Ladd term uses it
+/// (LBMSolver::setWallNumerics).
 /// @param lattice  Post-collision view (padded f and flags, LBMSolver).
 /// @param ownerMap Full unpadded owner field (device).
 /// @param uw*      Wall velocity half fields (may be null = static walls).
+/// @param ut*      Total (wall + modelled slip) half fields the step read;
+///                 null = the same as uw* (no wall model).
 /// @param refs     Device table, kLoadSlots * 3 floats: moment points [cells].
 cudaError_t launchBodyLoads(DeviceLatticeView lattice,
                             const std::uint8_t* ownerMap,
                             const std::uint16_t* uwx, const std::uint16_t* uwy,
-                            const std::uint16_t* uwz, const float* refs,
-                            bool periodicZ, double* out, cudaStream_t stream);
+                            const std::uint16_t* uwz, const std::uint16_t* utx,
+                            const std::uint16_t* uty, const std::uint16_t* utz,
+                            const float* refs, bool periodicZ, double* out,
+                            cudaStream_t stream);
+
+/// @brief Triangles of one body binned into a uniform bucket grid (CSR):
+/// bucket b = x + n0 (y + n1 z) holds ids[start[b] .. start[b+1]). A triangle
+/// sits in every bucket its bounding box touches. Coordinates are lattice
+/// cells, placed pose (a rotor at angle 0).
+struct TriGridView {
+    const float* tris  = nullptr; ///< 9 floats per triangle.
+    const int*   start = nullptr; ///< n0*n1*n2 + 1 offsets.
+    const int*   ids   = nullptr; ///< Triangle indices.
+    float origin[3] = {0.0f, 0.0f, 0.0f};
+    float bucket = 4.0f;          ///< Bucket edge [cells].
+    int   n[3] = {0, 0, 0};
+};
+
+/// @brief Per-triangle force snapshot of one owner: each of its wall links'
+/// momentum exchange (as launchBodyLoads computes it) is taken back to the
+/// placed pose by @p back (v' = pivot + R (v - pivot); identity for a still
+/// body) and added to the nearest triangle within the 27 buckets around the
+/// link midpoint. Forces are lattice units in the placed pose, 3 floats per
+/// triangle (zeroed here); links with no triangle in reach count in
+/// @p unmapped.
+cudaError_t launchSurfaceForces(DeviceLatticeView lattice, const std::uint8_t* ownerMap,
+                                const std::uint16_t* uwx, const std::uint16_t* uwy,
+                                const std::uint16_t* uwz, const std::uint16_t* utx,
+                                const std::uint16_t* uty, const std::uint16_t* utz,
+                                bool periodicZ, std::uint8_t owner, RigidMap back,
+                                TriGridView grid, float* out, std::int64_t triangles,
+                                unsigned long long* unmapped, cudaStream_t stream);
 
 /// @brief Gather a half-open box of an unpadded float field into a dense
 /// device buffer (x fastest).

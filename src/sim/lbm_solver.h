@@ -440,6 +440,21 @@ public:
     /// @param rho Lattice density to hold at the outlet (1 = reference), or 0.
     void setOutletDensity(float rho);
 
+    /// @brief Wall numerics the headless library runs with (StepParams::
+    /// oddTauMax and ::wallDensityLocal). The defaults, 0 and false, are the
+    /// app's numerics, which stay as they are. Take effect from the next step;
+    /// survive reset() and setFlags().
+    /// @param oddTauMax  Cap on the TRT odd relaxation time (> 1/2), or 0.
+    /// @param wallDensityLocal  Ladd's moving-wall term with the wall cell's
+    ///                   own density instead of 1.
+    void setWallNumerics(float oddTauMax, bool wallDensityLocal);
+
+    /// @brief Change the inlet speed (lattice units, 0 .. kMaxULat) without
+    /// touching the time step or tau: a run whose inflow follows a profile.
+    /// The startup ramp, while it runs, still scales it. Out-of-range values
+    /// are ignored.
+    void setInletSpeed(float uLat);
+
     /// @brief Replace the flag field from DEVICE memory without a restart: the
     /// moving-body path (a rotor re-voxelized at its new angle). Builds the
     /// edit mask on the device, swaps the flags, zeroes newly solid cells and

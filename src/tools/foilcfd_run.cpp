@@ -27,20 +27,48 @@
  *              "kinematic_viscosity_m2s": 1.48e-5 },    (optional)
  *     "inflow_ms": [u, v, w],                           (optional, still air)
  *     "ground": { "velocity_ms": [u, v, w] },           (optional; present = on)
+ *     "motion": { "speed_ms": [[t, v], ...] },          (optional, see below)
  *     "bodies": [ { "name": "...", "stl": "path relative to the case file",
  *                   "scale": 0.001, "rotation_axis": [0,1,0],
  *                   "rotation_deg": 0, "translation_m": [x,y,z],
  *                   "moment_ref_m": [x,y,z],            (optional)
  *                   "rotor": { "rpm": 12000 | "omega_rads": 1256.6,
  *                              "axis": [1,0,0], "point_m": [x,y,z],
- *                              "revoxelize_every": 0 } } ],   (optional)
+ *                              "revoxelize_every": 0 },       (optional)
+ *                   "motion": { "rotation_deg": [[t, deg], ...],
+ *                               "axis": [0,0,1], "point_m": [x,y,z] } } ],
+ *                                                         (optional, not with rotor)
  *     "run": { "steps": N | "sim_time_s": T,            (exactly one)
  *              "sample_every": S,                       (optional, ~200 samples)
  *              "average_last_fraction": 0.5,            (optional, (0, 1])
  *              "max_steps": 5000000 },                  (optional cap)
  *     "lattice": { "speed": 0.08, "reference_speed_ms": 0 },  (optional)
+ *     "wall_model": true | false,                       (optional, true)
+ *     "surface_loads": true | false,                    (optional, false)
  *     "device": { "index": -1, "uuid": "GPU-..." }      (optional)
  *   }
+ *
+ * Tables ("dynamic" runs). A table is [[t, value], ...]: times in seconds of
+ * simulated time, from 0 up, strictly increasing, read piecewise-linearly
+ * and held flat past either end; at most 10000 rows.
+ *   - motion.speed_ms: the body's speed through still air. In the body's
+ *     frame the inflow follows it (inflow_ms gives the direction, any
+ *     non-zero length) and so does a moving ground, in proportion
+ *     (ground.velocity_ms is the ground's velocity when the speed is
+ *     |inflow_ms|, so a ground equal to inflow_ms is the road under a car).
+ *     Values 0 to 1000 m/s; the time step is built for the table's largest.
+ *   - rotor.rpm / rotor.omega_rads may be a table instead of a number (a
+ *     spin-up). Values within +-1e6 rpm; the rotor is built for the largest
+ *     magnitude, and its sign may change.
+ *   - bodies[i].motion.rotation_deg: the whole body turns about axis and
+ *     point_m by the table's angle (a pitch sweep), relative to its placed
+ *     pose, so the table starts at 0. Values within +-3600 degrees.
+ * Speeds are set every few steps (kMotionEvery); the library's startup ramp
+ * still scales every speed while it runs (result "run.ramp_end_s").
+ *
+ * surface_loads: true writes one binary file per body with the load on each
+ * STL triangle, averaged over the same window as the mean loads; the format
+ * is docs/SURFACE_LOADS.md and the result's "surface_loads" lists the files.
  */
 #include <algorithm>
 #include <cmath>
@@ -51,6 +79,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 #include "foilcfd/foilcfd.h"
@@ -65,9 +94,21 @@ namespace {
 constexpr int kCaseSchema = 1;
 constexpr int kResultSchema = 1;
 
-/// tau below which the result warns that the walls are under-resolved
-/// (foilcfd.h, "Resolution": 0.548 measured clean, 0.5048 not).
+/// tau below which the grid alone no longer resolves the flow next to a
+/// wall (foilcfd.h, "Resolution"): the result then says what the walls
+/// measure there, which depends on the wall treatment.
 constexpr double kResolvedTau = 0.52;
+
+/// Steps between motion updates of a run with tables (speeds are held over
+/// each such chunk; a rotation schedule's angle is hit at each chunk's end).
+constexpr std::int64_t kMotionEvery = 32;
+
+/// Rows a table may hold.
+constexpr std::size_t kMaxTableRows = 10000;
+
+/// A rotation schedule's rotor is built this much faster than the table's
+/// steepest slope, so it can catch up after the startup ramp held it back.
+constexpr double kScheduleHeadroom = 1.25;
 
 /// @brief A case-file problem (exit 2), worded for the person who wrote it.
 struct CaseError : std::runtime_error {
@@ -140,6 +181,75 @@ Value arr3(const double v[3]) {
     return a;
 }
 
+/// @brief A piecewise-linear table value(t), flat past either end.
+struct Table {
+    std::vector<double> t, v;
+    bool on() const { return !t.empty(); }
+    /// @brief Value at time @p x [s].
+    double at(double x) const {
+        if (t.empty()) return 0.0;
+        if (x <= t.front()) return v.front();
+        if (x >= t.back()) return v.back();
+        const auto it = std::upper_bound(t.begin(), t.end(), x);
+        const std::size_t i = static_cast<std::size_t>(it - t.begin());
+        const double a = (x - t[i - 1]) / (t[i] - t[i - 1]);
+        return v[i - 1] + a * (v[i] - v[i - 1]);
+    }
+    /// @brief Largest |value|.
+    double maxAbs() const {
+        double m = 0.0;
+        for (double x : v) m = std::max(m, std::fabs(x));
+        return m;
+    }
+    /// @brief Steepest |slope| between rows [value per s].
+    double maxSlope() const {
+        double m = 0.0;
+        for (std::size_t i = 1; i < t.size(); ++i)
+            m = std::max(m, std::fabs(v[i] - v[i - 1]) / (t[i] - t[i - 1]));
+        return m;
+    }
+};
+
+/// @brief Parse a [[t, value], ...] table with values in [lo, hi], each
+/// value multiplied by @p scale after the check.
+Table table(const Value& j, const std::string& where, double lo, double hi, double scale = 1.0) {
+    if (!j.isArray() || j.a.empty())
+        throw CaseError(where + " must be a table [[t, value], ...] with at least one row");
+    if (j.a.size() > kMaxTableRows)
+        throw CaseError(where + " holds more than " + std::to_string(kMaxTableRows) + " rows");
+    Table out;
+    for (std::size_t i = 0; i < j.a.size(); ++i) {
+        const std::string w = where + "[" + std::to_string(i) + "]";
+        const Value& row = j.a[i];
+        if (!row.isArray() || row.a.size() != 2) throw CaseError(w + " must be [t, value]");
+        const double t = num(row.a[0], w);
+        const double v = num(row.a[1], w);
+        if (t < 0.0 || t > 1.0e4) throw CaseError(w + ": the time must be 0 to 10000 s");
+        if (!out.t.empty() && !(t > out.t.back()))
+            throw CaseError(w + ": the times must strictly increase");
+        if (v < lo || v > hi) {
+            char range[96];
+            std::snprintf(range, sizeof range, "from %.10g to %.10g", lo, hi);
+            throw CaseError(w + ": the value must be " + range);
+        }
+        out.t.push_back(t);
+        out.v.push_back(v * scale);
+    }
+    return out;
+}
+
+/// @brief A rotor speed: a number or a table, either in rpm or rad/s.
+Table rotorSpeed(const Value& j, const std::string& where, bool rpm) {
+    const double k = rpm ? 2.0 * 3.14159265358979323846 / 60.0 : 1.0;
+    const double lim = rpm ? 1.0e6 : 1.0e6 * 2.0 * 3.14159265358979323846 / 60.0;
+    if (j.isNumber()) {
+        const double v = num(j, where);
+        if (std::fabs(v) > lim) throw CaseError(where + " is out of range");
+        return Table{{0.0}, {v * k}};
+    }
+    return table(j, where, -lim, lim, k);
+}
+
 /// @brief One body's parsed description.
 struct BodySpec {
     std::string name;
@@ -150,8 +260,10 @@ struct BodySpec {
     bool   rotor = false;
     double axis[3] = {1, 0, 0};
     double point[3] = {0, 0, 0};
-    double omega = 0.0;
+    double omega = 0.0;           ///< Build speed [rad/s] (a table's largest).
+    Table  omegaTable;            ///< Rotor speed over time [rad/s] (one row if constant).
     int    revoxEvery = 0;
+    Table  angleTable;            ///< Rotation schedule [rad] (empty: none).
 };
 
 /// @brief Per-sample loads of one body.
@@ -178,8 +290,101 @@ Sample meanFrom(const std::vector<Sample>& s, std::size_t from) {
     return m;
 }
 
+/// @brief Sums written to the result beside each surface-load file.
+struct SurfaceSummary {
+    std::size_t triangles = 0;
+    double pressure[3] = {0, 0, 0};
+    double shear[3] = {0, 0, 0};
+};
+
+/// @brief Little-endian appenders (every platform this builds on is
+/// little-endian; the static check keeps it honest).
+template <typename T>
+void put(std::string& out, T v) {
+    static_assert(std::is_trivially_copyable_v<T>);
+    char b[sizeof(T)];
+    std::memcpy(b, &v, sizeof(T));
+    out.append(b, sizeof(T));
+}
+
+/// @brief Write one body's surface-load file (docs/SURFACE_LOADS.md) from
+/// the summed snapshots, through a temporary and a rename.
+SurfaceSummary writeSurfaceFile(foilcfd_sim* sim, int32_t body, const BodySpec& spec, const fs::path& file,
+                                const std::vector<double>& sum, std::size_t samples, double from, double to,
+                                int64_t unmapped, double density) {
+    SurfaceSummary out;
+    const std::size_t nt = sum.size() / 3;
+    out.triangles = nt;
+    std::vector<float> tris(nt * 9);
+    if (nt > 0) check(foilcfd_get_triangles(sim, body, tris.data(), tris.size()), sim, "triangles");
+    foilcfd_rotor_loads r{};
+    if (spec.rotor) check(foilcfd_get_rotor_loads(sim, body, &r), sim, "rotor loads");
+    std::string buf;
+    buf.reserve(128 + 52 * nt);
+    buf.append("FOILSL01", 8);
+    put<std::uint32_t>(buf, 1);
+    put<std::uint32_t>(buf, 128);
+    put<std::uint64_t>(buf, nt);
+    put<std::uint32_t>(buf, static_cast<std::uint32_t>(body));
+    put<std::uint32_t>(buf, spec.rotor ? 1u : 0u);
+    put<double>(buf, from);
+    put<double>(buf, to);
+    put<std::uint32_t>(buf, static_cast<std::uint32_t>(samples));
+    put<std::uint32_t>(buf, 52);
+    put<double>(buf, spec.rotor ? r.omega_rads : 0.0);
+    double ax[3] = {0, 0, 0}, pt[3] = {0, 0, 0};
+    if (spec.rotor) {
+        const double n = std::sqrt(spec.axis[0] * spec.axis[0] + spec.axis[1] * spec.axis[1]
+                                   + spec.axis[2] * spec.axis[2]);
+        for (int k = 0; k < 3; ++k) { ax[k] = n > 0.0 ? spec.axis[k] / n : 0.0; pt[k] = spec.point[k]; }
+    }
+    for (double v : ax) put<double>(buf, v);
+    for (double v : pt) put<double>(buf, v);
+    put<double>(buf, density);
+    put<std::uint32_t>(buf, static_cast<std::uint32_t>(std::min<int64_t>(unmapped, 0xffffffffLL)));
+    put<std::uint32_t>(buf, 0);
+    const double inv = samples > 0 ? 1.0 / static_cast<double>(samples) : 0.0;
+    for (std::size_t t = 0; t < nt; ++t) {
+        const float* v = &tris[9 * t];
+        const double e1[3] = {double(v[3]) - v[0], double(v[4]) - v[1], double(v[5]) - v[2]};
+        const double e2[3] = {double(v[6]) - v[0], double(v[7]) - v[1], double(v[8]) - v[2]};
+        double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2], e1[0] * e2[1] - e1[1] * e2[0]};
+        const double len = std::sqrt(n[0] * n[0] + n[1] * n[1] + n[2] * n[2]);
+        const double area = 0.5 * len;
+        for (double& c : n) c = len > 0.0 ? c / len : 0.0;
+        double F[3], P[3], S[3];
+        for (int k = 0; k < 3; ++k) F[k] = sum[3 * t + k] * inv;
+        const double fn = F[0] * n[0] + F[1] * n[1] + F[2] * n[2];
+        for (int k = 0; k < 3; ++k) {
+            P[k] = fn * n[k];          // zero for a zero normal: all of F is shear
+            S[k] = F[k] - P[k];
+            out.pressure[k] += P[k];
+            out.shear[k] += S[k];
+        }
+        for (int k = 0; k < 3; ++k) put<float>(buf, static_cast<float>((double(v[k]) + v[3 + k] + v[6 + k]) / 3.0));
+        for (double c : n) put<float>(buf, static_cast<float>(c));
+        put<float>(buf, static_cast<float>(area));
+        for (double c : P) put<float>(buf, static_cast<float>(c));
+        for (double c : S) put<float>(buf, static_cast<float>(c));
+    }
+    fs::path tmp = file;
+    tmp += ".part";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) throw RunError("cannot write the surface-load file " + utf8(file));
+        f.write(buf.data(), static_cast<std::streamsize>(buf.size()));
+        if (!f) throw RunError("cannot write the surface-load file " + utf8(file));
+    }
+    std::error_code ec;
+    fs::rename(tmp, file, ec);
+    if (ec) throw RunError("cannot write the surface-load file " + utf8(file) + ": " + ec.message());
+    return out;
+}
+
 /// @brief Run one case and fill @p result. Throws CaseError / RunError.
-void runCase(const fs::path& casePath, bool quiet, Value& result) {
+/// @param surfaceBase Path the surface-load files are named from
+///        ("<base>.body<i>.fsl").
+void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, Value& result) {
     // ---- parse --------------------------------------------------------------
     std::string text;
     {
@@ -196,7 +401,8 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
         throw CaseError(e.what());
     }
     onlyKeys(c, "case", {"foilcfd_case", "name", "domain", "air", "inflow_ms", "ground",
-                         "bodies", "run", "lattice", "device"});
+                         "bodies", "run", "lattice", "device", "wall_model",
+                         "surface_loads", "motion"});
     const Value* schema = c.find("foilcfd_case");
     if (!schema || !schema->isNumber() || schema->n != kCaseSchema)
         throw CaseError("case.foilcfd_case must be 1 (this runner reads schema 1)");
@@ -244,6 +450,26 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
     optVec3(c, "inflow_ms", "case", cfg.inflow_ms);
 
     // lattice + device
+    // wall_model: the app's wall model on every wall (default) or plain
+    // bounce-back
+    if (const Value* w = c.find("wall_model")) {
+        if (!w->isBool()) throw CaseError("case.wall_model must be true or false");
+        cfg.wall_treatment = w->b ? FOILCFD_WALLS_MODELLED : FOILCFD_WALLS_BOUNCE_BACK;
+    }
+    bool surfaceLoads = false;
+    if (const Value* sl = c.find("surface_loads")) {
+        if (!sl->isBool()) throw CaseError("case.surface_loads must be true or false");
+        surfaceLoads = sl->b;
+    }
+    // motion: the body's speed over time
+    Table speedTable;
+    if (const Value* m = c.find("motion")) {
+        onlyKeys(*m, "motion", {"speed_ms"});
+        const Value* sp = m->find("speed_ms");
+        if (!sp) throw CaseError("motion needs speed_ms");
+        speedTable = table(*sp, "motion.speed_ms", 0.0, 1000.0);
+        if (!(speedTable.maxAbs() > 0.0)) throw CaseError("motion.speed_ms is 0 throughout");
+    }
     if (const Value* lat = c.find("lattice")) {
         onlyKeys(*lat, "lattice", {"speed", "reference_speed_ms"});
         cfg.lattice_speed = optNum(*lat, "speed", 0.0, "lattice");
@@ -283,7 +509,7 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
             const std::string w = "bodies[" + std::to_string(i) + "]";
             const Value& b = bs->a[i];
             onlyKeys(b, w, {"name", "stl", "scale", "rotation_axis", "rotation_deg",
-                            "translation_m", "moment_ref_m", "rotor"});
+                            "translation_m", "moment_ref_m", "rotor", "motion"});
             BodySpec s;
             const Value* nm = b.find("name");
             s.name = (nm && nm->isString()) ? nm->s : ("body " + std::to_string(i));
@@ -306,8 +532,11 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
                 const Value* om = r->find("omega_rads");
                 if ((rpm != nullptr) == (om != nullptr))
                     throw CaseError(wr + " needs exactly one of rpm and omega_rads");
-                s.omega = rpm ? num(*rpm, wr + ".rpm") * 2.0 * 3.14159265358979323846 / 60.0
-                              : num(*om, wr + ".omega_rads");
+                s.omegaTable = rpm ? rotorSpeed(*rpm, wr + ".rpm", true)
+                                   : rotorSpeed(*om, wr + ".omega_rads", false);
+                // A constant speed keeps its sign; a table is built for its
+                // largest magnitude and set to the table before every chunk.
+                s.omega = s.omegaTable.t.size() == 1 ? s.omegaTable.v.front() : s.omegaTable.maxAbs();
                 if (!optVec3(*r, "axis", wr, s.axis)) throw CaseError(wr + ".axis is required");
                 if (!optVec3(*r, "point_m", wr, s.point)) throw CaseError(wr + ".point_m is required");
                 const double ev = optNum(*r, "revoxelize_every", 0.0, wr);
@@ -315,6 +544,29 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
                     throw CaseError(wr + ".revoxelize_every must be a whole number from 0 to 100000");
                 s.revoxEvery = static_cast<int>(ev);
                 s.rotor = true;
+            }
+            if (const Value* m = b.find("motion")) {
+                const std::string wm = w + ".motion";
+                if (s.rotor) throw CaseError(wm + " cannot go with rotor (a rotor already turns)");
+                onlyKeys(*m, wm, {"rotation_deg", "axis", "point_m"});
+                const Value* rd = m->find("rotation_deg");
+                if (!rd) throw CaseError(wm + " needs rotation_deg");
+                s.angleTable = table(*rd, wm + ".rotation_deg", -3600.0, 3600.0,
+                                     3.14159265358979323846 / 180.0);
+                if (s.angleTable.v.front() != 0.0)
+                    throw CaseError(wm + ".rotation_deg must start at 0 (angles are relative to the placed pose)");
+                if (!optVec3(*m, "axis", wm, s.axis)) throw CaseError(wm + ".axis is required");
+                if (!optVec3(*m, "point_m", wm, s.point)) throw CaseError(wm + ".point_m is required");
+                if (!(std::sqrt(s.axis[0] * s.axis[0] + s.axis[1] * s.axis[1] + s.axis[2] * s.axis[2]) > 0.0))
+                    throw CaseError(wm + ".axis must not be zero");
+                // Built as a rotor fast enough for the steepest part of the
+                // table; a table that never moves leaves the body still.
+                if (s.angleTable.maxSlope() > 0.0) {
+                    s.omega = kScheduleHeadroom * s.angleTable.maxSlope();
+                    s.omegaTable = Table{{0.0}, {0.0}};
+                } else {
+                    s.angleTable = Table{};
+                }
             }
             specs.push_back(s);
         }
@@ -334,6 +586,18 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
     double avgFrac = optNum(*run, "average_last_fraction", 0.5, "run");
     if (!(avgFrac > 0.0) || avgFrac > 1.0) throw CaseError("run.average_last_fraction must be in (0, 1]");
 
+    // A speed table scales the inflow and the ground: built at the table's
+    // largest speed (the time step must hold it), then set to the table.
+    double inflowLen = std::sqrt(cfg.inflow_ms[0] * cfg.inflow_ms[0] + cfg.inflow_ms[1] * cfg.inflow_ms[1]
+                                 + cfg.inflow_ms[2] * cfg.inflow_ms[2]);
+    if (speedTable.on()) {
+        if (!(inflowLen > 0.0))
+            throw CaseError("motion.speed_ms needs inflow_ms to give the direction of travel");
+        const double k = speedTable.maxAbs() / inflowLen;
+        for (int q = 0; q < 3; ++q) { cfg.inflow_ms[q] *= k; groundVel[q] *= k; }
+        inflowLen = speedTable.maxAbs();
+    }
+
     // ---- library ------------------------------------------------------------
     if (foilcfd_abi_version() != FOILCFD_ABI_VERSION)
         throw RunError("library ABI " + std::to_string(foilcfd_abi_version()) + " does not match this runner's "
@@ -348,7 +612,8 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
         int32_t idx = -1;
         check(foilcfd_add_stl_file(sim, s.stlPath.c_str(), &s.tr, &idx), sim, ("body " + s.name).c_str());
         if (s.hasRef) check(foilcfd_set_moment_reference(sim, idx, s.ref), sim, "moment point");
-        if (s.rotor) check(foilcfd_set_rotor(sim, idx, s.axis, s.point, s.omega, s.revoxEvery), sim, "rotor");
+        if (s.rotor || s.angleTable.on())
+            check(foilcfd_set_rotor(sim, idx, s.axis, s.point, s.omega, s.revoxEvery), sim, "rotor");
     }
     if (groundOn) check(foilcfd_set_ground(sim, 1, groundVel), sim, "ground");
 
@@ -372,20 +637,88 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
         every = static_cast<int64_t>(v);
     }
 
-    // ---- stepping with load samples ------------------------------------------
+    // ---- motion ------------------------------------------------------------------
     const std::size_t nb = specs.size();
+    const bool dynamic = speedTable.on() || std::any_of(specs.begin(), specs.end(), [](const BodySpec& b) {
+        return b.angleTable.on() || b.omegaTable.t.size() > 1;
+    });
+    double groundUnit[3] = {0, 0, 0}; // ground velocity per m/s of speed
+    if (speedTable.on())
+        for (int q = 0; q < 3; ++q) groundUnit[q] = groundVel[q] / inflowLen;
+    // Sets every table's value for the chunk that starts at @p t0 and ends
+    // at @p t1 (the time step is fixed, so both are known up front).
+    auto applyMotion = [&](double t0, double t1) {
+        const double tm = 0.5 * (t0 + t1);
+        if (speedTable.on()) {
+            const double v = speedTable.at(tm);
+            check(foilcfd_set_inflow_speed(sim, v), sim, "inflow speed");
+            if (groundOn) {
+                double g[3];
+                for (int q = 0; q < 3; ++q) g[q] = groundUnit[q] * v;
+                check(foilcfd_set_ground(sim, 1, g), sim, "ground speed");
+            }
+        }
+        for (std::size_t i = 0; i < nb; ++i) {
+            const BodySpec& b = specs[i];
+            if (b.angleTable.on()) {
+                // Aim at the table's angle at the chunk's end from where the
+                // body is now (the ramp may have held it back).
+                foilcfd_rotor_loads r{};
+                check(foilcfd_get_rotor_loads(sim, static_cast<int32_t>(i), &r), sim, "rotor state");
+                double w = (b.angleTable.at(t1) - r.angle_rad) / std::max(t1 - t0, 1e-30);
+                w = std::clamp(w, -b.omega, b.omega);
+                check(foilcfd_set_rotor_speed(sim, static_cast<int32_t>(i), w), sim, "rotation schedule");
+            } else if (b.rotor && b.omegaTable.t.size() > 1) {
+                check(foilcfd_set_rotor_speed(sim, static_cast<int32_t>(i), b.omegaTable.at(tm)), sim,
+                      "rotor speed");
+            }
+        }
+    };
+
+    // ---- surface loads: arm, and know the averaging window up front ---------------
+    const std::int64_t nSamplesPlanned = (total + every - 1) / every;
+    const std::size_t fromPlanned = static_cast<std::size_t>(nSamplesPlanned)
+        - std::max<std::size_t>(1, static_cast<std::size_t>(std::ceil(avgFrac * static_cast<double>(nSamplesPlanned))));
+    std::vector<std::vector<double>> surfSum(surfaceLoads ? nb : 0);
+    std::vector<std::vector<double>> surfOne(surfaceLoads ? nb : 0);
+    std::vector<int64_t> surfMiss(surfaceLoads ? nb : 0, 0);
+    std::size_t surfSamples = 0;
+    double surfFrom = 0.0, surfTo = 0.0;
+    for (std::size_t i = 0; i < surfSum.size(); ++i) {
+        foilcfd_body_info bi{};
+        check(foilcfd_get_body_info(sim, static_cast<int32_t>(i), &bi), sim, "body info");
+        const auto nt = static_cast<std::size_t>(bi.triangles);
+        surfSum[i].assign(nt * 3, 0.0);
+        surfOne[i].assign(nt * 3, 0.0);
+        int64_t miss = 0;
+        // The first read arms the body: every step call then measures its
+        // last two steps, the pair the loads are averaged over.
+        check(foilcfd_get_surface_forces(sim, static_cast<int32_t>(i), surfOne[i].data(), surfOne[i].size(), &miss),
+              sim, "surface forces");
+    }
+
+    // ---- stepping with load samples ------------------------------------------
     std::vector<std::vector<Sample>> hist(nb);
     std::vector<Sample> groundHist;
     std::vector<int64_t> sampleSteps;
     Value history = Value::array();
     int64_t done = 0;
+    const double dt = info.time_step_s;
     while (done < total) {
         const int64_t k = std::min(every, total - done);
-        check(foilcfd_step(sim, k), sim, "step");
+        // Motion runs in short chunks inside the sample interval.
+        for (int64_t inner = 0; inner < k;) {
+            const int64_t c = dynamic ? std::min<int64_t>(kMotionEvery, k - inner) : k - inner;
+            if (dynamic)
+                applyMotion(static_cast<double>(done + inner) * dt, static_cast<double>(done + inner + c) * dt);
+            check(foilcfd_step(sim, c), sim, "step");
+            inner += c;
+        }
         done += k;
         Value row = Value::object();
         row.set("step", Value::number(static_cast<double>(done)));
-        row.set("time_s", Value::number(static_cast<double>(done) * info.time_step_s));
+        row.set("time_s", Value::number(static_cast<double>(done) * dt));
+        if (speedTable.on()) row.set("speed_ms", Value::number(speedTable.at(static_cast<double>(done) * dt)));
         Value rowBodies = Value::array();
         for (std::size_t i = 0; i < nb; ++i) {
             foilcfd_loads l{};
@@ -395,12 +728,17 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
             Value rb = Value::object();
             rb.set("force_n", arr3(l.force_n));
             rb.set("moment_nm", arr3(l.moment_nm));
-            if (specs[i].rotor) {
+            if (specs[i].rotor || specs[i].angleTable.on()) {
                 foilcfd_rotor_loads r{};
                 check(foilcfd_get_rotor_loads(sim, static_cast<int32_t>(i), &r), sim, "rotor loads");
-                s.thrust = r.thrust_n; s.torque = r.torque_nm; s.power = r.shaft_power_w;
-                rb.set("thrust_n", Value::number(r.thrust_n));
-                rb.set("torque_nm", Value::number(r.torque_nm));
+                if (specs[i].rotor) {
+                    s.thrust = r.thrust_n; s.torque = r.torque_nm; s.power = r.shaft_power_w;
+                    rb.set("thrust_n", Value::number(r.thrust_n));
+                    rb.set("torque_nm", Value::number(r.torque_nm));
+                    rb.set("omega_rads", Value::number(r.omega_rads));
+                } else {
+                    rb.set("angle_deg", Value::number(r.angle_rad * 180.0 / 3.14159265358979323846));
+                }
             }
             hist[i].push_back(s);
             rowBodies.push(std::move(rb));
@@ -413,6 +751,20 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
             for (int q = 0; q < 3; ++q) s.force[q] = l.force_n[q];
             groundHist.push_back(s);
             row.set("ground_force_n", arr3(l.force_n));
+        }
+        // Surface loads inside the averaging window.
+        if (surfaceLoads && sampleSteps.size() >= fromPlanned) {
+            for (std::size_t i = 0; i < nb; ++i) {
+                int64_t miss = 0;
+                check(foilcfd_get_surface_forces(sim, static_cast<int32_t>(i), surfOne[i].data(),
+                                                 surfOne[i].size(), &miss),
+                      sim, "surface forces");
+                for (std::size_t q = 0; q < surfOne[i].size(); ++q) surfSum[i][q] += surfOne[i][q];
+                surfMiss[i] = std::max(surfMiss[i], miss);
+            }
+            if (surfSamples == 0) surfFrom = static_cast<double>(done) * dt;
+            surfTo = static_cast<double>(done) * dt;
+            ++surfSamples;
         }
         history.push(std::move(row));
         sampleSteps.push_back(done);
@@ -465,6 +817,14 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
     run_.set("averaged_from_step", Value::number(nSamples ? static_cast<double>(sampleSteps[from]) : 0.0));
     run_.set("samples_averaged", Value::number(static_cast<double>(nSamples - from)));
     run_.set("device", Value::string(info.device_name));
+    run_.set("wall_model", Value::boolean(info.wall_treatment == FOILCFD_WALLS_MODELLED));
+    run_.set("dynamic", Value::boolean(dynamic));
+    if (info.wall_treatment == FOILCFD_WALLS_MODELLED) {
+        run_.set("wall_model_cells", Value::number(info.wall_model_cells));
+        run_.set("wall_model_attached", Value::number(info.wall_model_active));
+        run_.set("wall_yplus_mean", Value::number(info.wall_yplus_mean));
+        run_.set("wall_yplus_max", Value::number(info.wall_yplus_max));
+    }
     result.set("run", std::move(run_));
 
     Value warnings = Value::array();
@@ -473,16 +833,27 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
                                     "the LES model carries the unresolved part (reynolds_effective)."));
     if (info.ramping)
         warnings.push(Value::string("The run ended inside the startup ramp; the loads are a transient."));
-    // Below this tau the bounce-back walls no longer resolve the flow next to
-    // them (measured: see "Resolution" in foilcfd.h), so say so with the number.
+    // Below this tau the grid alone no longer resolves the flow next to a
+    // wall (measured: see "Resolution" in foilcfd.h). With the wall model the
+    // pressure loads and a moving ground measure right and only skin friction
+    // on still surfaces stays an upper bound; plain bounce-back has nothing
+    // carrying the wall layer, so its near-wall loads are qualitative.
     if (info.tau > 0.0 && info.tau < kResolvedTau) {
         char buf[64];
         std::snprintf(buf, sizeof buf, "%.4f", info.tau);
-        warnings.push(Value::string(std::string("tau is ") + buf
-                                    + ", below 0.52: the walls are under-resolved, so friction, the "
-                                      "ground's effect and other near-wall loads are qualitative. A finer "
-                                      "cell, a higher lattice.speed (up to 0.12) or a higher viscosity "
-                                      "raises tau."));
+        if (info.wall_treatment == FOILCFD_WALLS_MODELLED)
+            warnings.push(Value::string(std::string("tau is ") + buf
+                                        + ": the wall model carries the layer next to every wall. Pressure "
+                                          "loads, a moving ground and rotor thrust are measured; skin friction "
+                                          "on surfaces at rest reads high (a smooth floor in real air at 1 mm "
+                                          "cells about ten times laminar theory), so treat friction-dominated "
+                                          "loads as an upper bound."));
+        else
+            warnings.push(Value::string(std::string("tau is ") + buf
+                                        + ", below 0.52, with plain bounce-back walls: friction, the ground's "
+                                          "effect and other near-wall loads are qualitative. Turn wall_model on "
+                                          "(the default), or raise tau with a finer cell, a higher lattice.speed "
+                                          "(up to 0.12) or a higher viscosity."));
     }
 
     Value bodiesOut = Value::array();
@@ -540,6 +911,31 @@ void runCase(const fs::path& casePath, bool quiet, Value& result) {
         g.set("mean_force_n", arr3(meanFrom(groundHist, from).force));
         result.set("ground", std::move(g));
     }
+    if (surfaceLoads) {
+        Value files = Value::array();
+        for (std::size_t i = 0; i < nb; ++i) {
+            const fs::path file = fs::path(surfaceBase.native() + fs::path(".body" + std::to_string(i) + ".fsl").native());
+            const SurfaceSummary sum = writeSurfaceFile(sim, static_cast<int32_t>(i), specs[i], file, surfSum[i],
+                                                        surfSamples, surfFrom, surfTo, surfMiss[i],
+                                                        cfg.air_density_kgm3);
+            Value f = Value::object();
+            f.set("body", Value::number(static_cast<double>(i)));
+            f.set("name", Value::string(specs[i].name));
+            f.set("file", Value::string(utf8(file.filename())));
+            f.set("triangles", Value::number(static_cast<double>(sum.triangles)));
+            f.set("samples", Value::number(static_cast<double>(surfSamples)));
+            f.set("from_time_s", Value::number(surfFrom));
+            f.set("to_time_s", Value::number(surfTo));
+            f.set("pressure_force_n", arr3(sum.pressure));
+            f.set("shear_force_n", arr3(sum.shear));
+            f.set("unmapped_links", Value::number(static_cast<double>(surfMiss[i])));
+            files.push(std::move(f));
+            if (surfMiss[i] > 0)
+                warnings.push(Value::string(specs[i].name + ": " + std::to_string(surfMiss[i])
+                                            + " wall links found no triangle; their force is in no surface record."));
+        }
+        result.set("surface_loads", std::move(files));
+    }
     result.set("history", std::move(history));
     result.set("warnings", std::move(warnings));
 }
@@ -593,7 +989,16 @@ int main(int argc, char** argv) {
     result.set("library", Value::string(foilcfd_version_string()));
     int code = 0;
     try {
-        runCase(fs::path(reinterpret_cast<const char8_t*>(casePath.c_str())), quiet, result);
+        // Surface-load files: next to the result, or next to the case file.
+        const fs::path cp(reinterpret_cast<const char8_t*>(casePath.c_str()));
+        fs::path base;
+        if (!outPath.empty()) {
+            base = fs::path(reinterpret_cast<const char8_t*>(outPath.c_str()));
+            if (base.extension() == ".json") base.replace_extension();
+        } else {
+            base = cp.parent_path() / cp.stem();
+        }
+        runCase(cp, base, quiet, result);
     } catch (const CaseError& e) {
         result.set("ok", Value::boolean(false));
         result.set("error", Value::string(std::string("invalid case: ") + e.what()));

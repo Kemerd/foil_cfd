@@ -254,6 +254,18 @@ struct StepParams {
     /// pinned to outletRho, velocity and the non-equilibrium part unchanged
     /// (a pressure outlet; the headless library sets 1).
     float outletRho   = 0.0f;
+    /// Cap on the TRT odd relaxation time tau-. 0 (the default, the app's
+    /// setting) keeps the magic parameter as given. A value > 1/2 lowers
+    /// Lambda to (tau - 1/2)(oddTauMax - 1/2) whenever the fixed Lambda would
+    /// put tau- above it: near tau = 1/2 the fixed Lambda leaves the odd
+    /// modes almost undamped and a moving wall's Ladd term feeds them (the
+    /// headless library sets 1, measured in its foilcfd.h).
+    float oddTauMax   = 0.0f;
+    /// Ladd's moving-wall term with the wall cell's own density instead of 1
+    /// (false, the app's setting, keeps rho_w = 1). Off rho = 1 the plain
+    /// form gives or takes momentum a uniform flow over a matched wall
+    /// should not see; the headless library turns it on.
+    bool  wallDensityLocal = false;
 };
 
 /// @brief Result slot of the momentum-exchange force reduction: total lattice

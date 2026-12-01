@@ -69,6 +69,10 @@ struct WallModelParams {
     float utCutoff = 1e-4f;
     /// EMA factor (kWallModelEmaAlpha unless experimenting).
     float emaAlpha = kWallModelEmaAlpha;
+    /// The stream-collide multiplies the stored wall velocity by the wall
+    /// cell's own density (StepParams::wallDensityLocal); the balance then
+    /// does the same. False (the app) keeps rho_w = 1.
+    bool wallDensityLocal = false;
 };
 
 /// @brief Device accumulator for the UI readout, zeroed by the launch
@@ -94,12 +98,21 @@ struct WallModelDeviceStats {
 /// @param uwz     Slip-field z array.
 /// @param params  Level-specific tunables (viscosity, cutoff, EMA).
 /// @param d_stats Device stats block (zeroed here before the launch).
+/// @param base    Optional per-cell velocity of the wall itself (half bits,
+///                same layout as the slip arrays): a moving ground or a
+///                rotor surface. When active, the law of the wall is solved
+///                on the velocity RELATIVE to the wall, the balance counts
+///                the wall's own Ladd term, and each listed cell is written
+///                base + slip, so the arrays the stream-collide reads stay
+///                the total wall velocity. Inactive (the app's case): a
+///                still wall, and the arrays hold the slip alone.
 cudaError_t launchWallModelUpdate(WallCellListView list,
                                   DeviceLatticeView lattice,
                                   std::uint16_t* uwx, std::uint16_t* uwy,
                                   std::uint16_t* uwz,
                                   const WallModelParams& params,
                                   WallModelDeviceStats* d_stats,
-                                  cudaStream_t stream);
+                                  cudaStream_t stream,
+                                  WallSlipView base = WallSlipView{});
 
 } // namespace foilcfd

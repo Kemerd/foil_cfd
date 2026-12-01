@@ -43,9 +43,9 @@ All little-endian. A 128-byte header, then one 52-byte record per triangle.
 | 0      | char[8]    | magic            | `FOILSL01` (no terminator) |
 | 8      | uint32     | version          | 1 |
 | 12     | uint32     | header_bytes     | 128 (records start here) |
-| 16     | uint64     | triangle_count   | records that follow, = triangles in the STL |
+| 16     | uint64     | triangle_count   | records that follow, = triangles the STL reader kept (see below) |
 | 24     | uint32     | body_index       | index in the case's `bodies` |
-| 28     | uint32     | is_rotor         | 1 for a rotor (spinning body), else 0 |
+| 28     | uint32     | is_rotor         | 1 for a rotor (spinning body), else 0 (a body on a `rotation_deg` schedule is 0, with omega and axis 0: its turn is not a spin to load the structure with) |
 | 32     | float64    | from_time_s      | first sample averaged [s of simulated time] |
 | 40     | float64    | to_time_s        | last sample averaged [s] |
 | 48     | uint32     | samples          | snapshots averaged |
@@ -67,9 +67,13 @@ All little-endian. A 128-byte header, then one 52-byte record per triangle.
 | 28     | float32[3] | pressure_force_n   | normal part of the air's force on this triangle [N], world |
 | 40     | float32[3] | shear_force_n      | tangential part [N], world |
 
-Records are in the same order as the triangles in the STL file, so record `k`
-belongs to facet `k` of the file. Degenerate facets (zero area) are kept, with
-a zero normal and zero forces.
+Records are in the order of the triangles in the STL file, so record `k`
+belongs to facet `k` of the file, with one exception: the STL reader drops
+facets whose three vertices coincide exactly, so when a file holds such
+slivers the later records shift down by one for each. `triangle_count` is
+what was kept, and `foilcfd_get_triangles` returns the same list. A facet
+with zero area that was kept has a zero normal; any force it collected is
+all in `shear_force_n`, so the records still sum to the body's force.
 
 ## Frame and pose
 
@@ -124,8 +128,16 @@ Resolution limits, stated plainly:
 `foilcfd_run` samples the surface forces at every load sample
 (`run.sample_every` steps) inside the averaging window, which is the last
 `run.average_last_fraction` of the samples, the same window as the result's
-`mean` loads. It writes the arithmetic mean of those snapshots. Each snapshot
-is one step's momentum exchange: an instantaneous load. Unsteady flow, such as
+`mean` loads. It writes the arithmetic mean of those snapshots.
+
+Each snapshot is the mean of two consecutive steps, the last two of the step
+call before it. One step alone is not a load: near tau 1/2 (real air on a
+fine grid) the momentum exchange of a moving wall swings with a period of
+two steps, nearly equal and opposite on odd and even steps. A floor running
+with the flow in real air at 1 mm cells measured -0.195 N on even steps and
++0.196 N on odd ones; the pair gives 0.0004 N. The body loads
+(`foilcfd_get_loads`) use the same pair, so the records sum to the result's
+`mean.force_n`. Unsteady flow, such as
 vortex shedding or blade passing, averages out over the window, so make the
 window cover several periods of whatever unsteadiness matters. `from_time_s`,
 `to_time_s` and `samples` say what was averaged.

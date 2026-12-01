@@ -80,7 +80,8 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
                                       std::uint16_t* __restrict__ uwy,
                                       std::uint16_t* __restrict__ uwz,
                                       WallModelParams p,
-                                      WallModelDeviceStats* __restrict__ stats) {
+                                      WallModelDeviceStats* __restrict__ stats,
+                                      WallSlipView base) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= list.count) return;
 
@@ -88,6 +89,17 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     const float nX = list.normalX[i];
     const float nY = list.normalY[i];
     const float nZ = list.normalZ[i];
+
+    // ---- the wall's own velocity (zero for the app's still walls) --------
+    // A moving ground or a rotor surface: the law of the wall describes the
+    // flow RELATIVE to the wall, and the cell's stored velocity must stay
+    // wall + slip, since the stream-collide reads one total per cell.
+    float vbx = 0.0f, vby = 0.0f, vbz = 0.0f;
+    if (base.uwx && base.uwy && base.uwz) {
+        vbx = __half2float(__ushort_as_half(base.uwx[cell]));
+        vby = __half2float(__ushort_as_half(base.uwy[cell]));
+        vbz = __half2float(__ushort_as_half(base.uwz[cell]));
+    }
 
     // ---- moments at the sample cell (padded index = unpadded + nx*ny) -----
     const long long ps = list.sampleIdx[i] + nxny;
@@ -102,7 +114,9 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     }
     rho = fmaxf(rho, 0.05f); // same floor as the collision kernel
     const float inv = 1.0f / rho;
-    const float ux = jx * inv, uy = jy * inv, uz = jz * inv;
+    // Velocity relative to the wall (the wall's own velocity is zero for a
+    // still wall, which leaves the app's arithmetic exactly as it was).
+    const float ux = jx * inv - vbx, uy = jy * inv - vby, uz = jz * inv - vbz;
 
     // ---- tangential projection -------------------------------------------
     const float un = ux * nX + uy * nY + uz * nZ;
@@ -116,8 +130,10 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     // as plain no-slip bounce-back until the flow re-attaches over it.
     if (ut < p.utCutoff) {
         list.uTau[i] = 0.0f;
-        const std::uint16_t zero = __half_as_ushort(__float2half_rn(0.0f));
-        uwx[cell] = zero; uwy[cell] = zero; uwz[cell] = zero;
+        // Plain (moving-wall) bounce-back: the wall's own velocity, no slip.
+        uwx[cell] = __half_as_ushort(__float2half_rn(vbx));
+        uwy[cell] = __half_as_ushort(__float2half_rn(vby));
+        uwz[cell] = __half_as_ushort(__float2half_rn(vbz));
         return;
     }
     const float itx = tx / ut, ity = ty / ut, itz = tz / ut;
@@ -139,9 +155,22 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     // shear force on this cell's stair-step area) and solving for u_w needs
     // no iteration — and no eddy viscosity, the property that makes iMEM fit
     // this solver (Asmuth et al. 2021).
+    // On a moving wall the total stored velocity is V_b + u_w t, so each
+    // link also carries the wall's own Ladd term -6 w (c_q' . V_b); it goes
+    // into M0 and the balance stays linear in the slip alone.
     float m0 = 0.0f, dcoef = 0.0f;
     const std::uint32_t mask = list.linkMask[i];
     const long long pc = cell + nxny;
+    // rho_w of the Ladd term (1 for the app; the cell's own density when the
+    // stream-collide uses it, WallModelParams::wallDensityLocal).
+    float rw = 1.0f;
+    if (p.wallDensityLocal) {
+        rw = 0.0f;
+#pragma unroll
+        for (int q = 0; q < kQ; ++q)
+            rw += load_f(f, static_cast<long long>(q) * ncellsPad + pc);
+        rw = fmaxf(rw, 0.05f);
+    }
 #pragma unroll
     for (int q = 1; q < kQ; ++q) {
         if (!(mask & (1u << q))) continue;
@@ -149,8 +178,10 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
         const float ct = -(wm_cx[q] * itx + wm_cy[q] * ity + wm_cz[q] * itz);
         const float fo =
             load_f(f, static_cast<long long>(o) * ncellsPad + pc);
-        m0 += 2.0f * fo * ct;
-        dcoef += 6.0f * wm_w[q] * ct * ct;
+        // c_o . V_b with c_o = -c_q (zero on a still wall).
+        const float cvb = -(wm_cx[q] * vbx + wm_cy[q] * vby + wm_cz[q] * vbz);
+        m0 += (2.0f * fo - 6.0f * wm_w[q] * rw * cvb) * ct;
+        dcoef += 6.0f * wm_w[q] * rw * ct * ct;
     }
 
     // Stair-step area of the cell's wall facet: a 45-degree facet exposes
@@ -183,9 +214,10 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     const float cap = fminf(0.5f * ut, 0.5f * kMaxSimSpeed);
     const float uwClamped = fminf(fmaxf(uw, -cap), cap);
 
-    uwx[cell] = __half_as_ushort(__float2half_rn(uwClamped * itx));
-    uwy[cell] = __half_as_ushort(__float2half_rn(uwClamped * ity));
-    uwz[cell] = __half_as_ushort(__float2half_rn(uwClamped * itz));
+    // Stored: the wall's own velocity plus the tangential slip.
+    uwx[cell] = __half_as_ushort(__float2half_rn(vbx + uwClamped * itx));
+    uwy[cell] = __half_as_ushort(__float2half_rn(vby + uwClamped * ity));
+    uwz[cell] = __half_as_ushort(__float2half_rn(vbz + uwClamped * itz));
 
     // ---- UI diagnostics ----------------------------------------------------
     const float yplus = list.sampleDist[i] * utau / p.nuLat;
@@ -203,9 +235,14 @@ cudaError_t launchWallModelUpdate(WallCellListView list,
                                   std::uint16_t* uwz,
                                   const WallModelParams& params,
                                   WallModelDeviceStats* d_stats,
-                                  cudaStream_t stream) {
+                                  cudaStream_t stream,
+                                  WallSlipView base) {
     if (list.count <= 0 || !list.cellIdx || !list.uTau || !lattice.f
         || !uwx || !uwy || !uwz || !d_stats)
+        return cudaErrorInvalidValue;
+    // The base must not alias the output: listed cells are rewritten as
+    // base + slip, which would compound across updates on shared storage.
+    if (base.active() && (base.uwx == uwx || base.uwy == uwy || base.uwz == uwz))
         return cudaErrorInvalidValue;
 
     // Stats are per-update; the wrapper owns the zeroing.
@@ -220,7 +257,7 @@ cudaError_t launchWallModelUpdate(WallCellListView list,
         static_cast<unsigned int>((list.count + kBlock - 1) / kBlock);
     wallModelUpdateKernel<<<blocks, kBlock, 0, stream>>>(
         list, lattice.f, lattice.dims.paddedCellCount(), nxny,
-        uwx, uwy, uwz, params, d_stats);
+        uwx, uwy, uwz, params, d_stats, base);
     return cudaGetLastError();
 }
 
