@@ -1,0 +1,462 @@
+/**
+ * @file foilcfd.h
+ * @brief FoilCFD headless library: a plain C ABI over the CUDA D3Q19
+ *        lattice-Boltzmann wind tunnel (TRT collision + Smagorinsky LES).
+ *
+ * FoilCFD - PolyForm Noncommercial 1.0.0 - see LICENSE
+ *
+ * ==========================================================================
+ *  What this library is
+ * ==========================================================================
+ *  The same solver the interactive FoilCFD app runs, without a window: no
+ *  OpenGL, no ImGui, nothing that needs a display. A caller creates a box of
+ *  cubic cells, drops STL bodies into it, optionally turns on a moving
+ *  ground and spins bodies as rotors, steps the flow and reads back forces,
+ *  moments, rotor thrust and torque, and the velocity and pressure fields.
+ *
+ *  Every function returns a foilcfd_status; nothing throws across the ABI.
+ *  On failure foilcfd_last_error(sim) holds a sentence saying why (and
+ *  foilcfd_last_error(NULL) for failures with no simulation yet, such as
+ *  foilcfd_create). Strings are UTF-8. The library is not thread-safe per
+ *  simulation: one simulation, one calling thread at a time. Separate
+ *  simulations may run on separate threads.
+ *
+ * ==========================================================================
+ *  Frames and units
+ * ==========================================================================
+ *  All inputs and outputs are SI (metres, seconds, kilograms, Newtons,
+ *  Pascals, radians) unless a name says otherwise (rotation_deg, rpm).
+ *  Conversion to and from lattice units goes through the solver's units.h,
+ *  the single unit-conversion authority:
+ *    dt = u_ref_lat * dx / U_ref, where U_ref is the fastest characteristic
+ *    speed of the case (inflow, moving ground, rotor tip) and u_ref_lat the
+ *    lattice speed assigned to it (0.08 by default, capped at 0.12 — the
+ *    low-Mach limit of the method).
+ *
+ *  The TUNNEL frame is the grid's own: +x runs from the inlet (x = 0) to the
+ *  outlet, +y is up, the ground (when on) is the bottom face, z spans the
+ *  side walls. The caller's WORLD frame is where STL bodies, moment points,
+ *  rotor axes and the inflow vector are given. When the inflow points along
+ *  +x the two frames coincide. Otherwise the scene is rotated so the inflow
+ *  runs down the tunnel: a yaw about +y first (crosswind), then a pitch
+ *  (flow from above or below). The pitch is refused while the ground is on,
+ *  because the ground must stay the tunnel floor. Loads are reported back in
+ *  the WORLD frame; fields are sampled on the tunnel grid with velocity
+ *  components in the TUNNEL frame (foilcfd_info::world_to_tunnel gives the
+ *  rotation).
+ *
+ *  domain_origin_m is the tunnel-frame position of the grid's low corner:
+ *  cell (i, j, k) spans origin + [i, i+1) * dx and so on. The tunnel frame
+ *  is the world frame rotated by world_to_tunnel about the world origin.
+ *
+ * ==========================================================================
+ *  Boundaries
+ * ==========================================================================
+ *  x = 0: velocity inlet at the inflow speed. x = nx-1: pressure outlet
+ *  (zero-gradient copy of the column upstream, its density held at the
+ *  reference, so the interior has a pressure reference and the inlet
+ *  delivers its full speed; a bare zero-gradient outlet lets the density
+ *  drift with the startup wave). y = ny-1: free-slip ceiling. y = 0:
+ *  free-slip floor, or the ground when foilcfd_set_ground is on. z faces: free-slip side walls
+ *  (default) or periodic (FOILCFD_SIDES_PERIODIC). Bodies are solid cells
+ *  with half-way bounce-back walls; the startup ramp of the app is kept (the
+ *  first 100 steps hold the wind and every wall at rest, then the inflow,
+ *  the ground and every rotor ease up to speed together over about nx
+ *  steps), so the first flow-through or two are a transient. Average loads
+ *  over the settled part of a run, not the first steps.
+ *
+ * ==========================================================================
+ *  Resolution: when the walls can be trusted
+ * ==========================================================================
+ *  tau = 0.5 + 3 nu dt / dx^2 (foilcfd_info::tau) says how much of the
+ *  viscosity the grid itself carries. Bounce-back walls, still or moving,
+ *  resolve the flow next to them only while tau is clearly above 0.5.
+ *  Measured with this library on a 96 x 32 x 24 tunnel at 10 m/s, dx 10 mm:
+ *   - tau 0.548: a ground running with the flow carries -0.013 N against
+ *     +1.40 N at rest (under 1%), the air over it stays at the inflow speed
+ *     to 0.01 m/s, and a cube's drag settles to Cd 1.97 with no scatter;
+ *   - tau 0.5048: the same ground running with the flow holds a spurious
+ *     layer about a third slower than the air above it and a floor load
+ *     two orders too large, and the ground at rest reads the wrong sign.
+ *  Real air on a millimetre grid lands at the floor tau of 0.5005
+ *  (foilcfd_info::tau_clamped): the Smagorinsky LES carries the bulk, but
+ *  wall friction and the ground's effect on the air next to it are not
+ *  resolved, and the app's wall model, which covers that regime, is not
+ *  part of this library. Below tau of about 0.52, treat near-wall loads as
+ *  qualitative. Since tau - 0.5 = 3 nu u_ref_lat / (U_ref dx), a finer
+ *  cell, a higher lattice_speed (up to 0.12) or a higher viscosity (a lower
+ *  Reynolds number) raises it.
+ *
+ * ==========================================================================
+ *  Moving ground
+ * ==========================================================================
+ *  The bottom cell layer (y = 0) becomes a solid wall whose surface moves at
+ *  the ground velocity: the rolling road of an automotive tunnel. In the
+ *  car's frame the road runs at the car's speed, so for a car driving at V
+ *  set inflow = (V, 0, 0) and ground velocity = (V, 0, 0): the air and the
+ *  road meet the car together and no false boundary layer grows on the
+ *  floor ahead of it. The wall sits on the face between cell layers 0 and 1,
+ *  i.e. at tunnel y = origin_y + dx. Method: Ladd's moving-wall bounce-back,
+ *  as for rotors below. The ground velocity must be tangential (no y part in
+ *  the tunnel frame).
+ *
+ * ==========================================================================
+ *  Rotating bodies (propellers, wheels)
+ * ==========================================================================
+ *  Method. A rotor is an ordinary STL body that turns about an axis through
+ *  a point at a constant angular velocity omega. Its wall moves at
+ *  u_w = omega x (r - p). Each bounce-back link returns its population plus
+ *  Ladd's moving-boundary correction 6 w_q rho_w (c_q . u_w) (rho_w = 1),
+ *  and the momentum exchange that measures the load uses the
+ *  Galilean-invariant form of Wen et al. (2014):
+ *    dP = (c_q - u_w) f_q + (c_q + u_w) f_q~ ,  f_q~ the returned population.
+ *  The body is re-voxelized at its current angle every N steps on the GPU
+ *  (ray parity over a sub-box hugging its swept cylinder). Cells the blade
+ *  sweeps into are emptied; cells it leaves are refilled with the
+ *  equilibrium of their fluid neighbours. N defaults to the step count in
+ *  which the tip travels half a cell (at u_ref_lat = 0.08 a tip at the
+ *  reference speed moves 0.08 cells per step, so N = 6); pass your own N to
+ *  trade accuracy for speed. A sub-box re-voxelization costs well under one
+ *  solver step for a few-thousand-triangle propeller. A swap that falls due
+ *  at the end of a foilcfd_step call runs at the start of the next one, so
+ *  loads are always read at least one step after the geometry they report
+ *  was put in place (straight after a swap the new walls have not been
+ *  streamed against yet and the momentum exchange measures the swap).
+ *
+ *  Limits, stated plainly:
+ *   - Stair-step geometry: the blade is resolved only as well as dx allows.
+ *     A blade a few cells thick gives qualitative thrust; resolve the chord
+ *     with 20+ cells for numbers you want to trust.
+ *   - The wall velocity is stored per FLUID cell, not per link: a cell
+ *     touching several walls carries the mean of their velocities at its
+ *     link midpoints (a wheel's contact patch with the road, a blade root at
+ *     a static hub). Within a cell of such corners the slip is smeared.
+ *   - Between re-voxelizations the solid mask is frozen while u_w keeps the
+ *     rigid-rotation field, so the mask lags the true blade by up to half a
+ *     cell at the tip.
+ *   - Cells covered and uncovered by the blade exchange momentum with it at
+ *     each re-voxelization that the momentum exchange does not count; it
+ *     shows up as small spikes in the instantaneous torque at that period.
+ *     Average over whole revolutions.
+ *   - The wall velocity is stored in half precision (about 3 significant
+ *     digits of a lattice speed below 0.12): fine for loads, not a
+ *     bit-exact wall speed.
+ *   - Compressibility: the method is weakly compressible. Tip speeds map to
+ *     the lattice speed cap, so tip Mach effects of a real propeller (tip
+ *     Mach above about 0.5) are not represented; the flow is solved as if
+ *     the air were incompressible at that tip speed.
+ *   - No mesh motion, no sliding mesh, no multiple reference frame: the
+ *     rotor is a moving solid in a fixed grid (immersed moving boundary).
+ *
+ *  Rotor outputs: thrust_n = F . a (the fluid force on the rotor along its
+ *  axis a; a propeller pushing air toward -a gets positive thrust),
+ *  torque_nm = M . a about the rotor point (the aerodynamic moment along a;
+ *  it opposes the spin, so it is negative for positive omega), and
+ *  shaft_power_w = -torque_nm * omega (what the motor must deliver).
+ */
+#ifndef FOILCFD_FOILCFD_H
+#define FOILCFD_FOILCFD_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+/* ------------------------------------------------------------------------ */
+/* Export macro: the shared library defines FOILCFD_BUILDING_LIBRARY.        */
+/* ------------------------------------------------------------------------ */
+#if defined(_WIN32)
+#  if defined(FOILCFD_BUILDING_LIBRARY)
+#    define FOILCFD_API __declspec(dllexport)
+#  else
+#    define FOILCFD_API __declspec(dllimport)
+#  endif
+#else
+#  define FOILCFD_API __attribute__((visibility("default")))
+#endif
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/**
+ * @brief ABI version of this header. Bumped on any change to a struct
+ *        layout or a function signature. Compare it with foilcfd_abi_version()
+ *        at load time and refuse a mismatch.
+ */
+#define FOILCFD_ABI_VERSION 1u
+
+/** @brief Opaque simulation handle. */
+typedef struct foilcfd_sim foilcfd_sim;
+
+/** @brief Result of every call. 0 is success. */
+typedef enum foilcfd_status {
+    FOILCFD_OK                   = 0, /**< Success. */
+    FOILCFD_ERR_INVALID_ARGUMENT = 1, /**< A null pointer, a range, a size. */
+    FOILCFD_ERR_CUDA             = 2, /**< The CUDA runtime or a kernel failed. */
+    FOILCFD_ERR_OUT_OF_MEMORY    = 3, /**< Device or host allocation failed. */
+    FOILCFD_ERR_IO               = 4, /**< An STL file could not be read. */
+    FOILCFD_ERR_GEOMETRY         = 5, /**< An STL was refused or voxelized empty. */
+    FOILCFD_ERR_DIVERGED         = 6, /**< The NaN / runaway watchdog tripped. */
+    FOILCFD_ERR_STATE            = 7, /**< Call made in the wrong state (e.g.
+                                           adding a body after the first step). */
+    FOILCFD_ERR_INTERNAL         = 8  /**< An unexpected internal failure. */
+} foilcfd_status;
+
+/** @brief Side-wall treatment of the two z faces. */
+typedef enum foilcfd_side_walls {
+    FOILCFD_SIDES_SLIP     = 0, /**< Free-slip walls (default; 3D bodies). */
+    FOILCFD_SIDES_PERIODIC = 1  /**< Periodic span (2.5D sections). */
+} foilcfd_side_walls;
+
+/** @brief Fields foilcfd_read_field can return. */
+typedef enum foilcfd_field {
+    FOILCFD_FIELD_VELOCITY = 0, /**< 3 floats per cell (u, v, w) [m/s], tunnel frame. */
+    FOILCFD_FIELD_PRESSURE = 1, /**< 1 float per cell, gauge pressure [Pa]. */
+    FOILCFD_FIELD_SOLID    = 2  /**< 1 float per cell: 0 fluid, else 1 + owner
+                                     (body index + 1, or 255 for the ground). */
+} foilcfd_field;
+
+/** @brief Body index that names the ground in load queries. */
+#define FOILCFD_BODY_GROUND (-2)
+
+/**
+ * @brief Simulation configuration. Fill with foilcfd_config_defaults first,
+ *        then set what you need; struct_size guards layout drift.
+ */
+typedef struct foilcfd_config {
+    uint32_t struct_size;            /**< sizeof(foilcfd_config). */
+    int32_t  nx, ny, nz;             /**< Domain size in cells (each >= 8). */
+    double   cell_size_m;            /**< Cell edge dx [m] (> 0). */
+    double   air_density_kgm3;       /**< Reference density [kg/m^3] (default 1.225). */
+    double   kinematic_viscosity_m2s;/**< nu [m^2/s] (default 1.48e-5); when <= 0,
+                                          dynamic_viscosity_pas / density is used. */
+    double   dynamic_viscosity_pas;  /**< mu [Pa s]; used only when nu <= 0. */
+    double   inflow_ms[3];           /**< Inflow velocity, world frame [m/s].
+                                          May be zero (still air, hovering rotor). */
+    double   domain_origin_m[3];     /**< Tunnel-frame position of the grid's low
+                                          corner [m]. */
+    int32_t  side_walls;             /**< foilcfd_side_walls. */
+    double   lattice_speed;          /**< Lattice speed of the reference speed;
+                                          0 = 0.08, capped at 0.12. */
+    double   reference_speed_ms;     /**< Optional floor on the reference speed
+                                          [m/s]; 0 = derived from the case. */
+    int32_t  device_index;           /**< CUDA device ordinal; -1 = 0 (the card a
+                                          job scheduler exposed first). */
+    char     device_uuid[48];        /**< Optional "GPU-xxxxxxxx-xxxx-..." UUID;
+                                          wins over device_index when set. */
+} foilcfd_config;
+
+/**
+ * @brief Placement of an STL body in the world frame, applied in this order:
+ *        scale (file units to metres), rotation about an axis through the
+ *        world origin, translation.
+ */
+typedef struct foilcfd_transform {
+    double scale;            /**< File units to metres (0.001 for mm files). > 0. */
+    double rotation_axis[3]; /**< Rotation axis (any length > 0; ignored when
+                                  rotation_deg == 0). */
+    double rotation_deg;     /**< Right-handed rotation angle [deg]. */
+    double translation_m[3]; /**< Translation [m]. */
+} foilcfd_transform;
+
+/** @brief Integrated loads on one body (or the ground), world frame. */
+typedef struct foilcfd_loads {
+    double force_n[3];       /**< Fluid force on the body [N], gauge: the reference
+                                  pressure is taken out link by link, so an open
+                                  surface (the ground) reports its friction and
+                                  its pressure above the reference only. */
+    double moment_nm[3];     /**< Fluid moment about moment_ref_m [N m]. */
+    double moment_ref_m[3];  /**< Point the moment is taken about (world) [m]. */
+    int64_t step;            /**< Step the loads were measured at. */
+    int64_t wall_links;      /**< Bounce-back links that touched the body. */
+} foilcfd_loads;
+
+/** @brief Rotor loads (a body with foilcfd_set_rotor). */
+typedef struct foilcfd_rotor_loads {
+    double thrust_n;         /**< F . axis [N]. */
+    double torque_nm;        /**< M . axis about the rotor point [N m]. */
+    double shaft_power_w;    /**< -torque_nm * omega [W]. */
+    double omega_rads;       /**< Angular velocity in effect (ramped) [rad/s]. */
+    double angle_rad;        /**< Angle turned since the start [rad]. */
+    int64_t revoxelizations; /**< Re-voxelizations so far. */
+    int32_t revoxelize_every;/**< Steps between re-voxelizations in use. */
+} foilcfd_rotor_loads;
+
+/** @brief What the voxelizer made of one body (valid after the first step). */
+typedef struct foilcfd_body_info {
+    int64_t triangles;       /**< Triangles loaded. */
+    int64_t open_edges;      /**< Mesh edges not shared by exactly two facets
+                                  (0 for a watertight STL). */
+    int64_t solid_cells;     /**< Cells the last voxelization marked solid. */
+    int32_t odd_parity_rows; /**< Rays that crossed the surface an odd number
+                                  of times (left fluid; non-zero = leaky mesh). */
+    int32_t is_rotor;        /**< 1 when foilcfd_set_rotor was called. */
+    int32_t box[6];          /**< Voxelization sub-box {x0,y0,z0,x1,y1,z1} in cells
+                                  (a rotor's covers its whole swept cylinder). */
+    double  tip_radius_m;    /**< Rotor: largest vertex distance from the axis [m]. */
+} foilcfd_body_info;
+
+/** @brief Run information: scaling, clock, honesty numbers. */
+typedef struct foilcfd_info {
+    uint32_t struct_size;        /**< sizeof(foilcfd_info); set by the caller. */
+    int32_t  nx, ny, nz;
+    double   cell_size_m;        /**< dx [m]. */
+    double   time_step_s;        /**< dt [s]. */
+    int64_t  steps;              /**< Steps since creation. */
+    double   sim_time_s;         /**< steps * dt [s]. */
+    double   reference_speed_ms; /**< U_ref [m/s] (fastest speed of the case). */
+    double   inflow_lattice;     /**< Inlet speed in lattice units. */
+    double   tau;                /**< Relaxation time in use (target). */
+    int32_t  tau_clamped;        /**< 1 when the target Reynolds number was out of
+                                      reach at this dx (LES carries the rest). */
+    double   reynolds_target;    /**< U_ref * L_ref / nu, L_ref = largest body extent. */
+    double   reynolds_effective; /**< What the lattice actually resolves. */
+    double   reference_length_m; /**< L_ref [m]. */
+    double   mlups;              /**< Million lattice updates per second, last batch. */
+    int32_t  ramping;            /**< 1 while the startup ramp is still running. */
+    int32_t  body_count;         /**< Bodies added. */
+    int32_t  ground_enabled;     /**< 1 when the moving ground is on. */
+    int32_t  device_ordinal;     /**< CUDA device in use. */
+    char     device_name[128];   /**< Device name. */
+    double   world_to_tunnel[9]; /**< Row-major rotation: v_tunnel = R v_world. */
+} foilcfd_info;
+
+/* ------------------------------------------------------------------------ */
+/* Versioning and errors                                                    */
+/* ------------------------------------------------------------------------ */
+
+/** @brief ABI version compiled into the library (== FOILCFD_ABI_VERSION). */
+FOILCFD_API uint32_t foilcfd_abi_version(void);
+
+/** @brief Human-readable library version, e.g. "foilcfd 1.0 (abi 1)". */
+FOILCFD_API const char* foilcfd_version_string(void);
+
+/** @brief Fixed English name of a status code. Never NULL. */
+FOILCFD_API const char* foilcfd_status_string(foilcfd_status status);
+
+/**
+ * @brief The last error sentence for @p sim, or for the calling thread's
+ *        last simulation-less failure when @p sim is NULL. Empty string when
+ *        there is none. Valid until the next call on the same simulation.
+ */
+FOILCFD_API const char* foilcfd_last_error(const foilcfd_sim* sim);
+
+/* ------------------------------------------------------------------------ */
+/* Lifecycle                                                                */
+/* ------------------------------------------------------------------------ */
+
+/** @brief Fill @p config with defaults (64^3 cells of 1 cm, still air). */
+FOILCFD_API void foilcfd_config_defaults(foilcfd_config* config);
+
+/**
+ * @brief Create a simulation. Selects the device and checks the request
+ *        against it; device memory is allocated at the first step, after the
+ *        bodies are in, because the time step depends on the fastest rotor.
+ * @param config Configuration (struct_size must be set).
+ * @param out    Receives the handle; NULL on failure.
+ */
+FOILCFD_API foilcfd_status foilcfd_create(const foilcfd_config* config,
+                                          foilcfd_sim** out);
+
+/** @brief Destroy a simulation and release its device memory. NULL is a no-op. */
+FOILCFD_API void foilcfd_destroy(foilcfd_sim* sim);
+
+/* ------------------------------------------------------------------------ */
+/* Scene (before the first step)                                            */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * @brief Add an STL body from a file (binary or ASCII).
+ * @param sim       Simulation.
+ * @param utf8_path File path, UTF-8.
+ * @param transform Placement (NULL = identity in metres).
+ * @param out_body  Receives the body index (0-based); may be NULL.
+ */
+FOILCFD_API foilcfd_status foilcfd_add_stl_file(foilcfd_sim* sim,
+                                                const char* utf8_path,
+                                                const foilcfd_transform* transform,
+                                                int32_t* out_body);
+
+/** @brief Add an STL body from a memory buffer; the bytes are copied. */
+FOILCFD_API foilcfd_status foilcfd_add_stl_memory(foilcfd_sim* sim,
+                                                  const void* data, size_t size,
+                                                  const foilcfd_transform* transform,
+                                                  int32_t* out_body);
+
+/**
+ * @brief Point the body's moment is taken about (world frame). Default: the
+ *        body's transform translation. For a rotor, the rotor point is used
+ *        for torque regardless.
+ */
+FOILCFD_API foilcfd_status foilcfd_set_moment_reference(foilcfd_sim* sim,
+                                                        int32_t body,
+                                                        const double point_m[3]);
+
+/**
+ * @brief Turn the moving ground on or off.
+ * @param enabled     Non-zero for on.
+ * @param velocity_ms Ground surface velocity, world frame [m/s] (NULL = at
+ *                    rest). Must have no vertical part in the tunnel frame.
+ */
+FOILCFD_API foilcfd_status foilcfd_set_ground(foilcfd_sim* sim, int32_t enabled,
+                                              const double velocity_ms[3]);
+
+/**
+ * @brief Make a body a rotor turning at @p omega_rads about @p axis through
+ *        @p point_m (world frame, right-hand rule).
+ * @param revoxelize_every Steps between re-voxelizations; 0 = automatic
+ *                         (tip travel of half a cell).
+ */
+FOILCFD_API foilcfd_status foilcfd_set_rotor(foilcfd_sim* sim, int32_t body,
+                                             const double axis[3],
+                                             const double point_m[3],
+                                             double omega_rads,
+                                             int32_t revoxelize_every);
+
+/* ------------------------------------------------------------------------ */
+/* Running and reading                                                      */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * @brief Advance @p steps time steps. The first call builds the grid,
+ *        voxelizes the bodies and allocates the device state (pass 0 to
+ *        build without stepping, e.g. to read the solid mask). Returns
+ *        FOILCFD_ERR_DIVERGED (with the solver's diagnosis) when the
+ *        watchdog trips; the simulation then refuses further steps.
+ */
+FOILCFD_API foilcfd_status foilcfd_step(foilcfd_sim* sim, int64_t steps);
+
+/** @brief Run information (struct_size must be set by the caller). */
+FOILCFD_API foilcfd_status foilcfd_get_info(foilcfd_sim* sim, foilcfd_info* out);
+
+/**
+ * @brief Integrated loads on a body, or on the ground with
+ *        FOILCFD_BODY_GROUND, measured at the current step.
+ */
+FOILCFD_API foilcfd_status foilcfd_get_loads(foilcfd_sim* sim, int32_t body,
+                                             foilcfd_loads* out);
+
+/** @brief Voxelization report of one body (after the first step). */
+FOILCFD_API foilcfd_status foilcfd_get_body_info(foilcfd_sim* sim, int32_t body,
+                                                 foilcfd_body_info* out);
+
+/** @brief Thrust, torque and power of a rotor body at the current step. */
+FOILCFD_API foilcfd_status foilcfd_get_rotor_loads(foilcfd_sim* sim, int32_t body,
+                                                   foilcfd_rotor_loads* out);
+
+/**
+ * @brief Copy a field into a caller buffer, x fastest, then y, then z.
+ * @param box   Half-open cell box {x0, y0, z0, x1, y1, z1}; NULL = the whole
+ *              grid. A slice is a box one cell thick.
+ * @param out   Buffer of at least @p out_count floats.
+ * @param out_count Floats available: cells * 3 for velocity, cells otherwise.
+ */
+FOILCFD_API foilcfd_status foilcfd_read_field(foilcfd_sim* sim,
+                                              foilcfd_field field,
+                                              const int32_t box[6],
+                                              float* out, size_t out_count);
+
+#ifdef __cplusplus
+} /* extern "C" */
+#endif
+
+#endif /* FOILCFD_FOILCFD_H */

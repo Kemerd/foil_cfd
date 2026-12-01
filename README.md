@@ -303,6 +303,20 @@ milliseconds what a CPU RANS solve does in hours. The memory-layout and precisio
 follow Lehmann's work on GPU-LBM (Esoteric Pull, mixed-precision storage — see
 [docs/CITATIONS.md](docs/CITATIONS.md)).
 
+## Headless library
+
+The same solver ships as `foilcfd`, a shared library with a plain C ABI
+([include/foilcfd/foilcfd.h](include/foilcfd/foilcfd.h)) for Windows and Linux: no window,
+no OpenGL, no ImGui. Open a tunnel from a config in SI units, drop STL bodies in by file or
+from memory, turn on a moving ground (a road under a car), spin a body as a rotor (a
+propeller, a fan, a wheel), step, and read back per-body forces and moments, rotor thrust,
+torque and shaft power, and velocity and pressure fields. Errors come back as codes and
+strings; no C++ exception crosses the ABI.
+
+`foilcfd_run` wraps it for scripts: a JSON case in, a JSON result out. Build it with the
+`lib-*` presets ([BUILDING.md](BUILDING.md#headless-library-foilcfd-windows-and-linux));
+`test_capi` is the C ABI's own test (a cube in a channel, a moving ground, a spinning paddle).
+
 ## Requirements
 
 - Windows 10/11, NVIDIA GPU (Ampere or newer recommended; ~5 GB VRAM at default grid)

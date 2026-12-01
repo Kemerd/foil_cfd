@@ -351,15 +351,16 @@ bool parseAscii(const std::vector<char>& bytes, StlMesh& mesh,
 // Public loader.
 // ===========================================================================
 
-StlLoadResult loadStl(const std::filesystem::path& path) {
-    StlLoadResult result;
+namespace {
 
-    std::vector<char> bytes;
+/// @brief Shared parse path of loadStl and loadStlFromMemory: everything
+/// after the bytes are in hand (size floor, content hash, binary/ASCII
+/// detection, the triangle cap, bounds). @p stem names the mesh when the
+/// file carries no solid name.
+StlLoadResult parseStlBytes(const std::vector<char>& bytes,
+                            const std::string& stem) {
+    StlLoadResult result;
     std::string err;
-    if (!readWholeFile(path, bytes, err)) {
-        result.rejectionReason = err;
-        return result;
-    }
     // Smaller than the shortest conceivable ASCII STL ("solid\nendsolid") and
     // far below the 84-byte binary minimum — reject before parsing.
     if (bytes.size() < 15) {
@@ -374,9 +375,6 @@ StlLoadResult loadStl(const std::filesystem::path& path) {
     // anything — this is the "stl:<hash>" warm-cache identity (plan 7.4) and
     // must depend only on file content.
     mesh.contentHash = fnv1a64(bytes.data(), bytes.size());
-    // UTF-8 stem: drag-and-drop now delivers correctly-decoded non-ASCII
-    // paths, for which stem().string() (ANSI code page on MSVC) would throw.
-    const std::string stem = platform::pathToUtf8(path.stem());
     mesh.name = stem;
 
     // Binary detection (plan 7.1): trust the 84-byte header + exact size
@@ -436,6 +434,40 @@ StlLoadResult loadStl(const std::filesystem::path& path) {
     result.ok = true;
     result.mesh = std::move(mesh);
     return result;
+}
+
+} // namespace
+
+StlLoadResult loadStl(const std::filesystem::path& path) {
+    std::vector<char> bytes;
+    std::string err;
+    if (!readWholeFile(path, bytes, err)) {
+        StlLoadResult result;
+        result.rejectionReason = err;
+        return result;
+    }
+    // UTF-8 stem: drag-and-drop now delivers correctly-decoded non-ASCII
+    // paths, for which stem().string() (ANSI code page on MSVC) would throw.
+    return parseStlBytes(bytes, platform::pathToUtf8(path.stem()));
+}
+
+StlLoadResult loadStlFromMemory(const void* data, std::size_t size,
+                                const std::string& name) {
+    // Same refusals as the file path, before any copy: a null buffer, and
+    // anything larger than the file-size cap readWholeFile enforces.
+    if (!data || size == 0) {
+        StlLoadResult result;
+        result.rejectionReason = "empty STL buffer";
+        return result;
+    }
+    if (static_cast<std::uint64_t>(size) > kMaxStlFileBytes) {
+        StlLoadResult result;
+        result.rejectionReason = "STL buffer exceeds the 1 GiB cap";
+        return result;
+    }
+    const char* p = static_cast<const char*>(data);
+    const std::vector<char> bytes(p, p + size);
+    return parseStlBytes(bytes, name.empty() ? std::string("memory") : name);
 }
 
 // ===========================================================================

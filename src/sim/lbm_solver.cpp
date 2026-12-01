@@ -77,6 +77,26 @@ struct LBMSolver::Impl {
     float*        mass   = nullptr;            ///< 2-float mass diagnostic {sum rho, count}.
     int*          nanDev = nullptr;            ///< Watchdog trip flag.
     std::uint8_t* editMask = nullptr;          ///< Unpadded VG-edit mask (reused).
+    int*          editCount = nullptr;         ///< Device edit counter for the
+                                               ///< moving-geometry flag swap
+                                               ///< (replaceFlagsOnDevice), lazy.
+
+    // Prescribed moving-wall velocity field (setPrescribedWallVelocity): the
+    // headless library's moving ground and rotors hand the coarse grid a
+    // per-cell wall velocity through the same Ladd bounce-back term the wall
+    // model drives. Not owned here; inactive (all null) for the app.
+    WallSlipView prescribedSlip{};
+
+    /// Outlet density anchor (setOutletDensity); 0 keeps the zero-gradient
+    /// outlet the app has always run with.
+    float outletRho = 0.0f;
+
+    /// @brief Wall velocity the coarse grid's bounce-back links carry this
+    /// step: the wall model's slip when it is built, else the caller's
+    /// prescribed field (inactive by default, so the app is unchanged).
+    WallSlipView coarseSlip() const {
+        return wmCoarse.active ? wmCoarse.slipView() : prescribedSlip;
+    }
 
     // ---- pinned host readback + events (all readbacks are poll-don't-stall:
     // the frame loop must never block on a D2H copy) ------------------------
@@ -1065,6 +1085,7 @@ struct LBMSolver::Impl {
         cudaFree(mass); mass = nullptr;
         cudaFree(nanDev); nanDev = nullptr;
         cudaFree(editMask); editMask = nullptr;
+        cudaFree(editCount); editCount = nullptr;
         cudaFreeHost(hForce); hForce = nullptr;
         cudaFreeHost(hMass); hMass = nullptr;
         cudaFreeHost(hNan); hNan = nullptr;
@@ -1473,6 +1494,7 @@ cudaError_t LBMSolver::stepN(int n) {
         // Ramped inlet: eases from rest over the startup window so the inlet
         // never over-drives the still-developing field (no impulsive shock).
         params.uInlet = s.effectiveU();
+        params.outletRho = s.outletRho;
         // Macroscopic stores feed rendering once per frame: only the batch's
         // final step pays the extra 16 B/cell of write traffic (plan 11).
         params.writeMacro = (i == n - 1);
@@ -1491,7 +1513,7 @@ cudaError_t LBMSolver::stepN(int n) {
 
         const cudaError_t err = launchStreamCollide(
             s.view(s.src), s.view(1 - s.src), params,
-            s.rho, s.u, s.v, s.w, s.stream, s.wmCoarse.slipView(),
+            s.rho, s.u, s.v, s.w, s.stream, s.coarseSlip(),
             s.qCoarse.view(), s.stretch.view());
         if (err != cudaSuccess) return err;
 
@@ -1582,7 +1604,7 @@ cudaError_t LBMSolver::stepN(int n) {
         // The reduction must see the same slip field the stream-collide of
         // its grid used, or the modeled wall stress drops out of Cd.
         const WallSlipView forceSlip =
-            fineForces ? s.wmFine.slipView() : s.wmCoarse.slipView();
+            fineForces ? s.wmFine.slipView() : s.coarseSlip();
         if (launchForceReduction(forceView, acc, s.stream, forceSlip)
             == cudaSuccess) {
             cudaMemcpyAsync(s.hForce, s.force, 3 * sizeof(float),
@@ -2633,6 +2655,98 @@ bool LBMSolver::seedFromCoarse(const LBMSolver& presolver, std::string* error) {
     if (auto err = s.seedFinerFromFine(); err != cudaSuccess)
         return fail("finer level re-seed failed", err);
     return true;
+}
+
+// ===========================================================================
+// Moving geometry (headless library, foilcfd.h)
+// ===========================================================================
+
+void LBMSolver::setPrescribedWallVelocity(WallSlipView field) {
+    // Stored as-is: the view is a set of borrowed device pointers the caller
+    // keeps alive. An inactive view restores plain bounce-back.
+    impl_->prescribedSlip = field.active() ? field : WallSlipView{};
+}
+
+void LBMSolver::setOutletDensity(float rho) {
+    // Anything not a sane positive density (NaN, negative, absurd) turns the
+    // anchor off rather than feeding the outlet a value that would blow up.
+    impl_->outletRho = (std::isfinite(rho) && rho > 0.1f && rho < 10.0f) ? rho : 0.0f;
+}
+
+bool LBMSolver::replaceFlagsOnDevice(const std::uint8_t* d_newFlags,
+                                     long long* editedCells, std::string* error) {
+    Impl& s = *impl_;
+    if (editedCells) *editedCells = 0;
+    if (!s.initialized) {
+        if (error) *error = "solver is not initialized";
+        return false;
+    }
+    if (!d_newFlags) {
+        if (error) *error = "null device flag field";
+        return false;
+    }
+    // The cascade and ISLBM keep per-level flag copies this path does not
+    // update; refuse rather than desynchronize them.
+    if (!s.chain.empty() || s.stretch.active) {
+        if (error) *error = "device flag swap needs a uniform single-level grid";
+        return false;
+    }
+    auto fail = [&](const char* what, cudaError_t err) {
+        if (error) *error = std::string(what) + ": " + cudaGetErrorString(err);
+        return false;
+    };
+    if (!s.editCount) {
+        if (auto err = cudaMalloc(&s.editCount, sizeof(int)); err != cudaSuccess)
+            return fail("edit counter allocation failed", err);
+    }
+    // Diff old vs new BEFORE the padded buffer is overwritten (same order as
+    // applyEditedFlags): 1 = newly solid, 2 = newly fluid.
+    if (auto err = launchBuildFlagEditMask(s.flags, d_newFlags, s.editMask,
+                                           s.editCount, s.dims, s.stream);
+        err != cudaSuccess)
+        return fail("flag diff failed", err);
+    // New flags into the interior of the padded buffer, then its ghosts.
+    if (auto err = cudaMemcpyAsync(s.flags + s.nxny, d_newFlags,
+                                   static_cast<std::size_t>(s.ncells),
+                                   cudaMemcpyDeviceToDevice, s.stream);
+        err != cudaSuccess)
+        return fail("flag copy failed", err);
+    if (auto err = launchRefreshGhostZFlags(s.flags, s.dims, s.stream);
+        err != cudaSuccess)
+        return fail("flag ghost refresh failed", err);
+    // Fix the populations of every cell that changed side: zero the newly
+    // solid, equilibrium-fill the newly fluid from their fluid neighbours.
+    if (auto err = launchApplyFlagEdits(s.view(s.src), s.f[1 - s.src],
+                                        s.editMask, s.stream);
+        err != cudaSuccess)
+        return fail("flag edit fixup failed", err);
+    launchRefreshGhostZ(s.f[0], s.dims, s.stream);
+    launchRefreshGhostZ(s.f[1], s.dims, s.stream);
+    if (editedCells) {
+        int count = 0;
+        if (auto err = cudaMemcpyAsync(&count, s.editCount, sizeof(int),
+                                       cudaMemcpyDeviceToHost, s.stream);
+            err != cudaSuccess)
+            return fail("edit count readback failed", err);
+        if (auto err = cudaStreamSynchronize(s.stream); err != cudaSuccess)
+            return fail("flag swap failed", err);
+        *editedCells = count;
+    }
+    // The ramp, the force gate and the step clock are deliberately left
+    // alone: a rotor turning is not a geometry restart. hostFlags keeps the
+    // last host upload (header contract) and the surface cache stays keyed
+    // to it — neither is read by the library path.
+    return cudaGetLastError() == cudaSuccess;
+}
+
+cudaError_t LBMSolver::syncReadbacks() {
+    Impl& s = *impl_;
+    if (!s.initialized) return cudaErrorNotReady;
+    // Drain the stream so every async readback event has completed, then fold
+    // them (watchdog verdict included) exactly as the next stepN would.
+    const cudaError_t err = cudaStreamSynchronize(s.stream);
+    s.pollAsync();
+    return err;
 }
 
 void LBMSolver::setForceEmaWindow(float flowThroughs) {

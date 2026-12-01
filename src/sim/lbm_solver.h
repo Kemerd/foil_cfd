@@ -418,6 +418,50 @@ public:
     /// flush. Takes effect on the next reset()/setFlags().
     void setStartupRampEnabled(bool enabled);
 
+    // ------ moving geometry (headless library, include/foilcfd/foilcfd.h) ----
+
+    /// @brief Hand the coarse grid a prescribed per-cell moving-wall velocity
+    /// (Ladd's moving-boundary bounce-back): every bounce-back link of a fluid
+    /// cell returns its population plus 6 w_q (c_q . u_w), with u_w read from
+    /// @p field at that fluid cell, and the force reduction subtracts the same
+    /// term. This is the term the iMEM wall model drives; it is used only while
+    /// the wall model is OFF (the wall model's own slip wins when it is on).
+    /// The pointers are borrowed: the caller keeps them alive until it passes
+    /// an inactive view (WallSlipView{}) or the solver shuts down.
+    /// @param field Half-precision per-cell wall velocity (lattice units),
+    ///              cellCount() entries per component, unpadded layout.
+    void setPrescribedWallVelocity(WallSlipView field);
+
+    /// @brief Anchor the outlet's density (StepParams::outletRho): 0, the
+    /// default and the app's setting, keeps the zero-gradient outlet; a value
+    /// > 0 makes it a pressure outlet at that density, so the interior has a
+    /// pressure reference and the equilibrium inlet delivers its full speed.
+    /// Takes effect from the next step; survives reset() and setFlags().
+    /// @param rho Lattice density to hold at the outlet (1 = reference), or 0.
+    void setOutletDensity(float rho);
+
+    /// @brief Replace the flag field from DEVICE memory without a restart: the
+    /// moving-body path (a rotor re-voxelized at its new angle). Builds the
+    /// edit mask on the device, swaps the flags, zeroes newly solid cells and
+    /// equilibrium-fills newly fluid ones from their fluid neighbours. Unlike
+    /// applyEditedFlags it leaves the startup ramp, the force gate and the step
+    /// clock untouched, and hostFlags() keeps the last HOST upload. Refused on
+    /// a refined (cascade) or ISLBM grid, whose level copies it cannot update.
+    /// @param d_newFlags  New unpadded flag field, cellCount() bytes, device.
+    /// @param editedCells Optional: receives the changed-cell count (costs one
+    ///                    stream sync); pass nullptr to stay asynchronous.
+    /// @param error       On failure, receives a human-readable reason.
+    /// @return True on success.
+    bool replaceFlagsOnDevice(const std::uint8_t* d_newFlags,
+                              long long* editedCells, std::string* error);
+
+    /// @brief Block until the solver's stream drains, then fold every pending
+    /// async readback (watchdog verdict, timing, force EMA) so nanDetected()
+    /// and perfStats() describe the steps already launched. Headless callers
+    /// use it at the end of a batch; the app's frame loop never needs it.
+    /// @return The stream's synchronization status.
+    cudaError_t syncReadbacks();
+
     /// @brief Provide the CLEAN-FOIL (VG-free) flag field the suction-surface
     /// extraction (extractSuctionDelta99 / separationOnsetXc) measures from.
     /// The live flags may carry VG voxels, and a vane crossing the mid-span

@@ -61,6 +61,16 @@ struct StlLoadResult {
 /// @return Mesh with populated bounds/hash, or a rejection reason.
 StlLoadResult loadStl(const std::filesystem::path& path);
 
+/// @brief Parse an STL already in memory (the headless library's buffer
+/// entry point, foilcfd.h): identical detection, caps and rejection reasons
+/// as loadStl, minus the file read. The bytes are copied; the caller keeps
+/// ownership of @p data.
+/// @param data Pointer to the raw STL bytes (binary or ASCII).
+/// @param size Byte count.
+/// @param name Mesh name when the file carries none (e.g. "propeller").
+StlLoadResult loadStlFromMemory(const void* data, std::size_t size,
+                                const std::string& name);
+
 // ===========================================================================
 // Watertightness pre-check (plan 7.3). The GPU voxelizer detects bad parity
 // per row at voxelization time; this host-side edge-pairing census runs once

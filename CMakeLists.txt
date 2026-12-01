@@ -1,6 +1,8 @@
 # FoilCFD build system. Single configure command (see BUILDING.md):
 #   cmake -B build -G "Visual Studio 17 2022" -A x64 -T cuda=12.9
 #   cmake --build build --config Release
+# Headless library only (no window, no GL; Windows or Linux), via presets:
+#   cmake --preset lib-windows   /   cmake --preset lib-linux
 # FoilCFD - PolyForm Noncommercial 1.0.0 - see LICENSE
 cmake_minimum_required(VERSION 3.24)
 
@@ -14,6 +16,16 @@ set(FOILCFD_CUDA_ARCHS "native" CACHE STRING
 set(CMAKE_CUDA_ARCHITECTURES "${FOILCFD_CUDA_ARCHS}")
 
 project(FoilCFD LANGUAGES CXX CUDA)
+
+# ---------------------------------------------------------------------------
+# What to build. The defaults reproduce the original build exactly (the app
+# plus the CTest suite) and add the headless library beside it. A display-
+# less build machine turns the app off: then GLFW/ImGui are never fetched
+# and nothing links OpenGL.
+# ---------------------------------------------------------------------------
+option(FOILCFD_BUILD_APP     "Build the interactive app (GLFW + Dear ImGui + OpenGL)" ON)
+option(FOILCFD_BUILD_LIBRARY "Build the headless foilcfd shared library and foilcfd_run" ON)
+option(FOILCFD_BUILD_TESTS   "Build the CTest suite under tests/" ON)
 
 # C++20 host code, CUDA C++ kernels (plan section 1).
 set(CMAKE_CXX_STANDARD 20)
@@ -39,8 +51,9 @@ find_package(CUDAToolkit REQUIRED)
 
 # ---------------------------------------------------------------------------
 # Vendored dependencies (plan section 2): GLFW 3.4 + Dear ImGui docking
-# branch via FetchContent. No other third-party code.
+# branch via FetchContent. No other third-party code. App only.
 # ---------------------------------------------------------------------------
+if(FOILCFD_BUILD_APP)
 include(FetchContent)
 
 set(GLFW_BUILD_DOCS OFF CACHE BOOL "" FORCE)
@@ -128,6 +141,86 @@ target_link_libraries(FoilCFD PRIVATE
 if(MSVC)
     set_target_properties(FoilCFD PROPERTIES WIN32_EXECUTABLE OFF)
 endif()
+endif() # FOILCFD_BUILD_APP
+
+# ---------------------------------------------------------------------------
+# The headless library: the solver, the STL loader and the GPU voxelizer
+# behind the plain C ABI of include/foilcfd/foilcfd.h. No GL, no ImGui, no
+# window code: it builds and runs on a machine without a display. The CUDA
+# runtime links statically, so foilcfd.dll / libfoilcfd.so needs only the
+# NVIDIA driver at run time. Only the foilcfd_* symbols are exported.
+# ---------------------------------------------------------------------------
+if(FOILCFD_BUILD_LIBRARY)
+    enable_language(C) # the ABI test is plain C
+
+    # The target is foilcfd_lib, its files foilcfd.dll / libfoilcfd.so
+    # (OUTPUT_NAME). A target named foilcfd would share its Visual Studio
+    # project file with the app's FoilCFD on a case-insensitive file
+    # system (FoilCFD.vcxproj), and the app would silently stop building.
+
+    add_library(foilcfd_lib SHARED
+        src/lib/foilcfd_capi.cpp
+        src/lib/body_kernels.cu
+        src/geom/airfoil.cpp      # voxelizer.cpp -> vg.cpp -> surface frames
+        src/geom/stl.cpp
+        src/geom/vg.cpp           # voxelizer.cpp's deriveVGPatchBoxFine
+        src/geom/voxelizer.cpp    # buildBoundaryFlags
+        src/geom/voxelizer_stl.cu
+        src/sim/lbm_core.cu
+        src/sim/lbm_refine.cu
+        src/sim/lbm_solver.cpp
+        src/sim/lbm_stretch.cpp
+        src/sim/lbm_wallmodel.cu
+        src/sim/wall_model.cpp)
+    target_include_directories(foilcfd_lib
+        PUBLIC  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+        PRIVATE src)
+    target_compile_definitions(foilcfd_lib PRIVATE FOILCFD_BUILDING_LIBRARY)
+    target_link_libraries(foilcfd_lib PRIVATE CUDA::cudart_static)
+    # NVIDIA's static runtime names the static CRT (LIBCMT) as a default
+    # library; this DLL uses the dynamic CRT like the rest of the build, so
+    # that second CRT is kept out of the link (MSVC warning LNK4098).
+    if(MSVC)
+        target_link_options(foilcfd_lib PRIVATE /NODEFAULTLIB:LIBCMT)
+    endif()
+    set_target_properties(foilcfd_lib PROPERTIES
+        OUTPUT_NAME              foilcfd
+        CUDA_RUNTIME_LIBRARY     Static
+        POSITION_INDEPENDENT_CODE ON
+        CXX_VISIBILITY_PRESET    hidden
+        CUDA_VISIBILITY_PRESET   hidden
+        VISIBILITY_INLINES_HIDDEN ON)
+
+    # The batch runner: JSON case in, JSON result out (src/tools/).
+    add_executable(foilcfd_run src/tools/foilcfd_run.cpp)
+    target_link_libraries(foilcfd_run PRIVATE foilcfd_lib)
+
+    # The C ABI test (tests/test_capi.c): cube in a channel, moving ground,
+    # rotor. Lives with the library so a library-only build still has it.
+    add_executable(test_capi tests/test_capi.c)
+    target_link_libraries(test_capi PRIVATE foilcfd_lib)
+    if(NOT MSVC)
+        target_link_libraries(test_capi PRIVATE m)
+    endif()
+
+    # One output folder for the three, per configuration, so the runner and
+    # the test find the library beside them on Windows (no PATH games) and
+    # through $ORIGIN on Linux. The app's own output location is untouched.
+    foreach(t foilcfd_lib foilcfd_run test_capi)
+        set_target_properties(${t} PROPERTIES
+            RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+            LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
+            ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/lib/$<CONFIG>"
+            BUILD_RPATH "$ORIGIN"
+            INSTALL_RPATH "$ORIGIN")
+    endforeach()
+
+    install(TARGETS foilcfd_lib foilcfd_run
+        RUNTIME DESTINATION bin
+        LIBRARY DESTINATION bin
+        ARCHIVE DESTINATION lib)
+    install(FILES include/foilcfd/foilcfd.h DESTINATION include/foilcfd)
+endif()
 
 # ---------------------------------------------------------------------------
 # Tests (CTest). Eight real tests: four host-only (units math, .dat parsing,
@@ -137,4 +230,10 @@ endif()
 # device-bound set on machines without a CUDA card.
 # ---------------------------------------------------------------------------
 enable_testing()
-add_subdirectory(tests)
+if(FOILCFD_BUILD_TESTS)
+    add_subdirectory(tests)
+endif()
+if(FOILCFD_BUILD_LIBRARY)
+    add_test(NAME test_capi COMMAND test_capi)
+    set_tests_properties(test_capi PROPERTIES LABELS "gpu" TIMEOUT 900)
+endif()

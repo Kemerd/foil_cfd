@@ -1,0 +1,143 @@
+/**
+ * @file body_kernels.cuh
+ * @brief Device kernels of the headless library (include/foilcfd/foilcfd.h):
+ *        per-body voxel stamping, rigid triangle transforms for rotors, the
+ *        prescribed moving-wall velocity field (Ladd bounce-back input), the
+ *        per-body momentum-exchange loads, and box gathers for field reads.
+ *
+ * FoilCFD - PolyForm Noncommercial 1.0.0 - see LICENSE
+ *
+ * The solver core (sim/lbm_core.cuh) owns the lattice, its frozen D3Q19
+ * ordering and the padded f layout; nothing here changes how a step runs.
+ * These kernels only (a) build the flag field and the wall-velocity field
+ * the core's existing moving-wall path reads, and (b) read the populations
+ * back out per body. Ownership of a solid cell is a byte per cell:
+ *   0            not solid (or a boundary marker),
+ *   1 .. 32      body index + 1,
+ *   kOwnerGround the moving or fixed ground (bottom cell layer).
+ */
+#pragma once
+
+#include <cstdint>
+#include <cuda_runtime_api.h>
+
+#include "../sim/lbm_core.cuh"
+
+/// Marks the small box helpers callable from host and device code: nvcc sees
+/// the qualifiers, the host compiler of foilcfd_capi.cpp sees plain inlines.
+#if defined(__CUDACC__)
+#define FOILCFD_LIB_HD __host__ __device__
+#else
+#define FOILCFD_LIB_HD
+#endif
+
+namespace foilcfd {
+namespace lib {
+
+/// Most bodies one simulation carries (owner bytes 1..kMaxBodies).
+inline constexpr int kMaxBodies = 32;
+
+/// Owner byte of the ground layer.
+inline constexpr std::uint8_t kOwnerGround = 255;
+
+/// Load slots: one per body plus the ground (slot kMaxBodies).
+inline constexpr int kLoadSlots = kMaxBodies + 1;
+
+/// Doubles per load slot: Fx Fy Fz Mx My Mz links.
+inline constexpr int kLoadStride = 7;
+
+/// @brief Rigid motion of one owner, in lattice units (cells, steps):
+/// u(r) = vel + omega x (r - point). Static bodies carry zeros.
+struct OwnerMotion {
+    float vel[3]   = {0.0f, 0.0f, 0.0f}; ///< Translational wall velocity.
+    float omega[3] = {0.0f, 0.0f, 0.0f}; ///< Angular velocity [rad/step].
+    float point[3] = {0.0f, 0.0f, 0.0f}; ///< Point on the rotation axis [cells].
+};
+
+/// @brief Row-major 3x3 rotation plus a pivot and a post-shift, applied to
+///        every vertex as v' = pivot + R (v - pivot) - shift.
+struct RigidMap {
+    float r[9]     = {1, 0, 0, 0, 1, 0, 0, 0, 1};
+    float pivot[3] = {0.0f, 0.0f, 0.0f};
+    float shift[3] = {0.0f, 0.0f, 0.0f};
+};
+
+/// @brief Integer cell box, half-open: [x0, x1) x [y0, y1) x [z0, z1).
+struct CellBox {
+    int x0 = 0, y0 = 0, z0 = 0;
+    int x1 = 0, y1 = 0, z1 = 0;
+    FOILCFD_LIB_HD int nx() const { return x1 - x0; }
+    FOILCFD_LIB_HD int ny() const { return y1 - y0; }
+    FOILCFD_LIB_HD int nz() const { return z1 - z0; }
+    FOILCFD_LIB_HD long long cells() const {
+        return static_cast<long long>(nx()) * ny() * nz();
+    }
+    FOILCFD_LIB_HD bool valid() const { return x1 > x0 && y1 > y0 && z1 > z0; }
+};
+
+/// @brief Map @p count triangles (9 floats each) through @p map into @p dst.
+/// @param src   Source vertices (device), lattice cells, tunnel frame.
+/// @param dst   Destination (device), may not alias @p src.
+cudaError_t launchMapTriangles(const float* src, float* dst, std::uint32_t count,
+                               RigidMap map, cudaStream_t stream);
+
+/// @brief Copy a sub-box voxelization into the full flag/owner fields: every
+/// sub cell the voxelizer marked Solid becomes Solid with @p owner in the
+/// full grid, but only where the full cell is still Fluid (boundary markers,
+/// the ground and earlier bodies win).
+/// @param sub      Sub-box flags (device, box.cells() bytes, x fastest).
+/// @param box      Where the sub-box sits in the full grid.
+/// @param flags    Full unpadded flag field (device).
+/// @param ownerMap Full owner field (device).
+/// @param dims     Full grid dims.
+cudaError_t launchStampOwner(const std::uint8_t* sub, CellBox box,
+                             std::uint8_t* flags, std::uint8_t* ownerMap,
+                             GridDims dims, std::uint8_t owner,
+                             cudaStream_t stream);
+
+/// @brief Build the prescribed wall-velocity field: for every fluid cell, the
+/// mean over its solid links of the owning wall's velocity at the link
+/// midpoint (cell centre + c_q / 2), times @p rampFactor, stored as IEEE half
+/// bits in uw[3]. Non-fluid and wall-free cells get zero.
+/// @param flags    Full unpadded flag field (device).
+/// @param ownerMap Full owner field (device).
+/// @param motions  Device table, kLoadSlots entries (slot = owner - 1, ground
+///                 at kMaxBodies).
+/// @param periodicZ True when the span is periodic (z neighbours wrap).
+cudaError_t launchWallVelocity(const std::uint8_t* flags,
+                               const std::uint8_t* ownerMap,
+                               const OwnerMotion* motions, float rampFactor,
+                               GridDims dims, bool periodicZ,
+                               std::uint16_t* uwx, std::uint16_t* uwy,
+                               std::uint16_t* uwz, cudaStream_t stream);
+
+/// @brief Per-owner Galilean-invariant momentum exchange (Wen et al. 2014)
+/// on the post-collision buffer: for each fluid cell and each link q whose
+/// neighbour x + c_q is solid,
+///   dP = c_q (2 f_q - k) - u_w k,   k = 6 w_q (c_q . u_w),
+/// where u_w is the cell's prescribed wall velocity; force and moment about
+/// the slot's reference point (arm to the link midpoint) are accumulated per
+/// owner into @p out (kLoadSlots * kLoadStride doubles, zeroed here).
+/// @param lattice  Post-collision view (padded f and flags, LBMSolver).
+/// @param ownerMap Full unpadded owner field (device).
+/// @param uw*      Wall velocity half fields (may be null = static walls).
+/// @param refs     Device table, kLoadSlots * 3 floats: moment points [cells].
+cudaError_t launchBodyLoads(DeviceLatticeView lattice,
+                            const std::uint8_t* ownerMap,
+                            const std::uint16_t* uwx, const std::uint16_t* uwy,
+                            const std::uint16_t* uwz, const float* refs,
+                            bool periodicZ, double* out, cudaStream_t stream);
+
+/// @brief Gather a half-open box of an unpadded float field into a dense
+/// device buffer (x fastest).
+cudaError_t launchGatherBoxF(const float* src, GridDims dims, CellBox box,
+                             float* dst, cudaStream_t stream);
+
+/// @brief Gather the ownership of a box as floats: 0 for non-solid cells,
+/// 1 + owner byte for solid ones (foilcfd_field FOILCFD_FIELD_SOLID).
+cudaError_t launchGatherSolid(const std::uint8_t* flags,
+                              const std::uint8_t* ownerMap, GridDims dims,
+                              CellBox box, float* dst, cudaStream_t stream);
+
+} // namespace lib
+} // namespace foilcfd

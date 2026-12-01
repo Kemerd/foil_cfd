@@ -35,6 +35,50 @@ card (`cuda_smoke`, `m0_taylor_green`, `m1_cavity`, `m2_cylinder` — the plan
 ctest --test-dir build -C Release -LE gpu
 ```
 
+## Headless library (`foilcfd`), Windows and Linux
+
+The solver also builds as a shared library with a plain C ABI
+(`include/foilcfd/foilcfd.h`): no window, no OpenGL, no ImGui, so it builds
+and runs on a machine without a display. Beside it come `foilcfd_run` (a JSON
+case in, a JSON result out) and `test_capi` (the C ABI test). The CUDA runtime
+is linked statically: the library needs only the NVIDIA driver at run time.
+
+The `lib-*` presets in `CMakePresets.json` turn the app off
+(`FOILCFD_BUILD_APP=OFF`, so GLFW and ImGui are never fetched) and build into
+`out/build/<preset>/`, never into the app's `build/` folder.
+
+Windows (VS 2022, CUDA 12.9 toolset; any CUDA 12.8 or newer works):
+
+```powershell
+cmake --preset lib-windows             # Turing to Blackwell (75;86;89;120)
+cmake --build --preset lib-windows
+.\out\build\lib-windows\bin\Release\test_capi.exe
+```
+
+Linux (CUDA 12.8 or newer; point `CMAKE_CUDA_COMPILER` at its `nvcc` if an
+older one is first on `PATH`):
+
+```bash
+cmake --preset lib-linux -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc
+cmake --build --preset lib-linux -j
+./out/build/lib-linux/bin/Release/test_capi
+```
+
+`lib-windows-native` and `lib-linux-native` compile for the card in the
+machine only (faster development builds). The outputs land together in
+`out/build/<preset>/bin/<config>/` (`foilcfd.dll` or `libfoilcfd.so`,
+`foilcfd_run`, `test_capi`); point a host program at that folder.
+`cmake --install` copies the library, the runner and the header.
+
+The three switches, all ON by default so a plain configure builds exactly what
+it always did plus the library:
+
+| Option | Builds |
+|---|---|
+| `FOILCFD_BUILD_APP` | The interactive app (fetches GLFW and ImGui, links OpenGL) |
+| `FOILCFD_BUILD_LIBRARY` | `foilcfd_lib` (files `foilcfd.dll` / `libfoilcfd.so`), `foilcfd_run`, `test_capi` |
+| `FOILCFD_BUILD_TESTS` | The CTest suite under `tests/` |
+
 ## Critical environment facts (this machine)
 
 - **The `nvcc` on PATH is CUDA 10.1 — never use it.** The `-T cuda=12.9`

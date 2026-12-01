@@ -1,0 +1,62 @@
+{
+  "version": 5,
+  "cmakeMinimumRequired": { "major": 3, "minor": 24, "patch": 0 },
+  "configurePresets": [
+    {
+      "name": "lib-base",
+      "hidden": true,
+      "description": "Headless library only: no app, no GLFW/ImGui fetch, no OpenGL.",
+      "binaryDir": "${sourceDir}/out/build/${presetName}",
+      "cacheVariables": {
+        "FOILCFD_BUILD_APP": "OFF",
+        "FOILCFD_BUILD_LIBRARY": "ON",
+        "FOILCFD_BUILD_TESTS": "OFF",
+        "FOILCFD_CUDA_ARCHS": "75;86;89;120"
+      }
+    },
+    {
+      "name": "lib-windows",
+      "inherits": "lib-base",
+      "displayName": "Headless library (Windows, VS 2022, CUDA 12.9)",
+      "description": "foilcfd.dll + foilcfd_run.exe + test_capi.exe for Turing to Blackwell. Needs CUDA 12.8 or newer (sm_120); change the toolset with -T cuda=<version> for another installed toolkit.",
+      "generator": "Visual Studio 17 2022",
+      "architecture": { "value": "x64", "strategy": "set" },
+      "toolset": { "value": "cuda=12.9", "strategy": "set" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Windows" }
+    },
+    {
+      "name": "lib-windows-native",
+      "inherits": "lib-windows",
+      "displayName": "Headless library (Windows, this machine's GPU only)",
+      "description": "Fast development build: compiles only for the card in this machine.",
+      "cacheVariables": { "FOILCFD_CUDA_ARCHS": "native" }
+    },
+    {
+      "name": "lib-linux",
+      "inherits": "lib-base",
+      "displayName": "Headless library (Linux, Ninja or Makefiles, CUDA 12.8+)",
+      "description": "libfoilcfd.so + foilcfd_run + test_capi. Point CMAKE_CUDA_COMPILER at nvcc 12.8 or newer if it is not first on PATH.",
+      "generator": "Unix Makefiles",
+      "cacheVariables": { "CMAKE_BUILD_TYPE": "Release" },
+      "condition": { "type": "equals", "lhs": "${hostSystemName}", "rhs": "Linux" }
+    },
+    {
+      "name": "lib-linux-native",
+      "inherits": "lib-linux",
+      "displayName": "Headless library (Linux, this machine's GPU only)",
+      "cacheVariables": { "FOILCFD_CUDA_ARCHS": "native" }
+    }
+  ],
+  "buildPresets": [
+    { "name": "lib-windows", "configurePreset": "lib-windows", "configuration": "Release" },
+    { "name": "lib-windows-native", "configurePreset": "lib-windows-native", "configuration": "Release" },
+    { "name": "lib-linux", "configurePreset": "lib-linux" },
+    { "name": "lib-linux-native", "configurePreset": "lib-linux-native" }
+  ],
+  "testPresets": [
+    { "name": "lib-windows", "configurePreset": "lib-windows", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "lib-windows-native", "configurePreset": "lib-windows-native", "configuration": "Release", "output": { "outputOnFailure": true } },
+    { "name": "lib-linux", "configurePreset": "lib-linux", "output": { "outputOnFailure": true } },
+    { "name": "lib-linux-native", "configurePreset": "lib-linux-native", "output": { "outputOnFailure": true } }
+  ]
+}

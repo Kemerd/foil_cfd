@@ -171,6 +171,50 @@ struct LatticeScaling {
                          * static_cast<float>(spanCells);
         return (qref > 0.0f) ? forceLat / qref : 0.0f;
     }
+
+    // ------ dimensional conversions for the headless library ------
+    //
+    // The lattice carries rho_lat = 1 for the reference fluid, so a lattice
+    // momentum per step maps to a physical force through the reference
+    // density and the (dx, dt) pair:
+    //   F_phys = F_lat * rho_phys * dx^4 / dt^2        [N]
+    //   M_phys = M_lat * rho_phys * dx^5 / dt^2        [N m]   (arm in cells)
+    //   p_phys = cs^2 (rho_lat - 1) * rho_phys (dx/dt)^2  [Pa, gauge]
+    // Computed in double: dx^4 is ~1e-12 for millimetre cells, and a float
+    // product of four such factors loses digits the caller will want.
+
+    /// @brief Lattice force (momentum per step) to Newtons.
+    /// @param forceLat Momentum-exchange force in lattice units.
+    /// @param rhoPhys  Reference fluid density [kg/m^3].
+    double forceToPhysical(double forceLat, double rhoPhys) const {
+        if (dt <= 0.0f) return 0.0;
+        const double d = static_cast<double>(dx);
+        const double t = static_cast<double>(dt);
+        return forceLat * rhoPhys * (d * d * d * d) / (t * t);
+    }
+
+    /// @brief Lattice moment (cells x lattice force) to Newton-metres.
+    /// @param momentLat Moment in lattice units (arm measured in cells).
+    /// @param rhoPhys   Reference fluid density [kg/m^3].
+    double momentToPhysical(double momentLat, double rhoPhys) const {
+        return forceToPhysical(momentLat, rhoPhys) * static_cast<double>(dx);
+    }
+
+    /// @brief Lattice density to gauge pressure [Pa] about the reference
+    /// state, through the ideal-gas-like LBM equation of state p = cs^2 rho
+    /// with cs^2 = 1/3 (D3Q19).
+    /// @param rhoLat  Local lattice density.
+    /// @param rhoPhys Reference fluid density [kg/m^3].
+    double pressureToPhysical(double rhoLat, double rhoPhys) const {
+        if (dt <= 0.0f) return 0.0;
+        const double c = static_cast<double>(dx) / static_cast<double>(dt);
+        return (rhoLat - 1.0) / 3.0 * rhoPhys * c * c;
+    }
+
+    /// @brief Physical angular velocity [rad/s] to lattice units [rad/step].
+    double angularVelocityToLattice(double omegaRadS) const {
+        return omegaRadS * static_cast<double>(dt);
+    }
 };
 
 /// @brief Build the full lattice scaling from physical inputs (the ONLY
@@ -215,6 +259,68 @@ inline LatticeScaling computeScaling(const PhysicalParams& phys,
     // Both Reynolds numbers, for the "simulating at Re X (target Y)" readout.
     s.reTarget    = phys.airspeed_ms * phys.chord_m / phys.nu_m2s;
     s.reEffective = s.u_lat * static_cast<float>(chordCells) / s.nu_lat;
+    return s;
+}
+
+/// @brief Build the lattice scaling from a CELL SIZE and a reference speed
+/// (the headless library path, foilcfd.h). The airfoil app fixes dx from a
+/// chord and the cell count; a general body in a box instead names dx
+/// directly, and its fastest characteristic speed need not be the inflow: a
+/// propeller tip, a moving ground or a hovering rotor in still air (zero
+/// inflow) all set the Mach budget. So the time step is pinned by the
+/// REFERENCE speed, and the inlet's lattice speed follows from it:
+///   dt     = uLatRef * dx / U_ref           (U_ref -> uLatRef, the Mach cap)
+///   u_lat  = U_inflow * dt / dx             (<= uLatRef by construction)
+///   nu_lat = nu_phys * dt / dx^2,  tau = 3 nu_lat + 1/2, clamped as above.
+/// The reference LENGTH (refLengthCells) only feeds the two Reynolds-number
+/// readouts and the chord-normalized helpers; pick the body's own size.
+/// With U_inflow = 0 the inlet holds still air and reTarget reports the
+/// Reynolds number at U_ref instead (the only meaningful speed left).
+/// @param dxMeters       Cell size [m] (> 0).
+/// @param inflowMs       Inflow speed magnitude [m/s] (>= 0).
+/// @param refSpeedMs     Fastest characteristic speed [m/s]; raised to at
+///                       least inflowMs so the inlet never exceeds uLatRef.
+/// @param nuM2s          Kinematic viscosity [m^2/s].
+/// @param refLengthCells Reference length in cells (Reynolds readouts).
+/// @param uLatRef        Lattice speed assigned to U_ref; clamped to kMaxULat.
+/// @return Fully-populated LatticeScaling (dt = 0 when the inputs are
+///         unusable: dx <= 0 or no speed at all — callers must refuse it).
+inline LatticeScaling computeScalingFromCellSize(float dxMeters, float inflowMs,
+                                                 float refSpeedMs, float nuM2s,
+                                                 int refLengthCells,
+                                                 float uLatRef = kDefaultULat) {
+    LatticeScaling s;
+    // Defensive floor on every input: a zero or negative value would make dt
+    // and nu infinite or negative, and those propagate silently into tau.
+    const float inflow = std::max(inflowMs, 0.0f);
+    const float uRef   = std::max(refSpeedMs, inflow);
+    const float ulRef  = std::clamp(uLatRef, 1e-4f, kMaxULat);
+    const int   nRef   = std::max(refLengthCells, 1);
+    s.phys.chord_m     = dxMeters * static_cast<float>(nRef);
+    s.phys.airspeed_ms = inflow;
+    s.phys.nu_m2s      = nuM2s;
+    s.chordCells       = nRef;
+    s.dx               = dxMeters;
+    if (!(dxMeters > 0.0f) || !(uRef > 0.0f) || !(nuM2s > 0.0f)) {
+        s.dt = 0.0f; // the caller's refusal signal
+        return s;
+    }
+
+    // Time step from the reference speed; the inlet speed follows.
+    s.dt    = ulRef * dxMeters / uRef;
+    s.u_lat = inflow * s.dt / dxMeters;
+
+    // Viscosity and the tau clamp, exactly as computeScaling does it.
+    s.nu_lat_target = nuM2s * s.dt / (dxMeters * dxMeters);
+    const float tauTarget = 3.0f * s.nu_lat_target + 0.5f;
+    s.tau        = std::max(tauTarget, kMinTau);
+    s.tauClamped = (tauTarget < kMinTau);
+    s.nu_lat     = (s.tau - 0.5f) / 3.0f;
+
+    // Reynolds readouts over the reference length, at the reference speed
+    // (the inflow may be zero for a hovering rotor).
+    s.reTarget    = uRef * s.phys.chord_m / nuM2s;
+    s.reEffective = ulRef * static_cast<float>(nRef) / s.nu_lat;
     return s;
 }
 

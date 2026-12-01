@@ -383,7 +383,7 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
                                     float smagPrefactor, float uInlet,
                                     int writeMacro, WallSlipView slip,
                                     QLinkView qlink, StretchView stretch,
-                                    float tauRampMul) {
+                                    float tauRampMul, float outletRho) {
     const long long cell =
         static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
     if (cell >= ncells) return;
@@ -417,13 +417,36 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
             // wake convects out cleanly). x-1 is always in range: outlet
             // cells live only at x = nx-1.
             float r = 0.0f, jx = 0.0f, jy = 0.0f, jz = 0.0f;
+            if (outletRho > 0.0f) {
+                // Pressure outlet (StepParams::outletRho): the copied set is
+                // shifted by feq(outletRho - rho, u), linear in rho, so the
+                // density lands on the anchor while u and fneq are kept.
+                float fo[kQ];
 #pragma unroll
-            for (int q = 0; q < kQ; ++q) {
-                const float fq =
-                    load_f(src, static_cast<long long>(q) * ncellsPad + pcell - 1);
-                store_f(dst, static_cast<long long>(q) * ncellsPad + pcell, fq);
-                r += fq;
-                jx += d_cx[q] * fq; jy += d_cy[q] * fq; jz += d_cz[q] * fq;
+                for (int q = 0; q < kQ; ++q) {
+                    fo[q] = load_f(src, static_cast<long long>(q) * ncellsPad + pcell - 1);
+                    r += fo[q];
+                    jx += d_cx[q] * fo[q]; jy += d_cy[q] * fo[q]; jz += d_cz[q] * fo[q];
+                }
+                const float invR = 1.0f / fmaxf(r, 0.05f);
+                const float ux = jx * invR, uy = jy * invR, uz = jz * invR;
+                float shift[kQ];
+                equilibrium19(outletRho - r, ux, uy, uz, shift);
+#pragma unroll
+                for (int q = 0; q < kQ; ++q)
+                    store_f(dst, static_cast<long long>(q) * ncellsPad + pcell, fo[q] + shift[q]);
+                r = outletRho;
+                jx = ux * r; jy = uy * r; jz = uz * r;
+            } else {
+                // Plain zero-gradient copy (the app's outlet, unchanged).
+#pragma unroll
+                for (int q = 0; q < kQ; ++q) {
+                    const float fq =
+                        load_f(src, static_cast<long long>(q) * ncellsPad + pcell - 1);
+                    store_f(dst, static_cast<long long>(q) * ncellsPad + pcell, fq);
+                    r += fq;
+                    jx += d_cx[q] * fq; jy += d_cy[q] * fq; jz += d_cz[q] * fq;
+                }
             }
             if (writeMacro) {
                 const float inv = 1.0f / r;
@@ -1027,6 +1050,33 @@ __global__ void fillFloatKernel(float* __restrict__ dst, long long n,
     if (i < n) dst[i] = value;
 }
 
+// ===========================================================================
+// Device-side flag diff for moving geometry (foilcfd.h rotors). One thread
+// per real cell: compare the live padded flag against the new unpadded one
+// and classify the SOLID transition exactly as LBMSolver::applyEditedFlags
+// does on the host. Only Solid <-> non-Solid changes matter to the fixup
+// kernel; boundary-marker changes never happen on this path.
+// ===========================================================================
+
+__global__ void buildFlagEditMaskKernel(const std::uint8_t* __restrict__ oldPad,
+                                        const std::uint8_t* __restrict__ newFlags,
+                                        std::uint8_t* __restrict__ editMask,
+                                        int* __restrict__ editCount,
+                                        long long ncells, long long nxny) {
+    const long long cell =
+        static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (cell >= ncells) return;
+    // Old flag sits one ghost plane into the padded buffer.
+    const bool wasSolid = oldPad[cell + nxny] == kFlagSolid;
+    const bool isSolid  = newFlags[cell] == kFlagSolid;
+    const std::uint8_t edit = (wasSolid == isSolid) ? 0 : (isSolid ? 1 : 2);
+    editMask[cell] = edit;
+    // Warp-aggregated count: one atomic per warp that saw any edit.
+    const unsigned int ballot = __ballot_sync(__activemask(), edit != 0);
+    if (ballot != 0 && (threadIdx.x & 31) == (__ffs(ballot) - 1))
+        atomicAdd(editCount, __popc(ballot));
+}
+
 /// @brief 1D grid size for @p n threads at the standard block size.
 inline unsigned int gridFor(long long n) {
     return static_cast<unsigned int>((n + kBlock - 1) / kBlock);
@@ -1117,7 +1167,8 @@ cudaError_t launchStreamCollide(DeviceLatticeView src, DeviceLatticeView dst,
                 src.f, dst.f, src.flags, macroRho, macroU, macroV, macroW,
                 ncells, src.dims.paddedCellCount(), nxny, src.dims.nx,
                 params.tau, params.magicLambda, smagPre, params.uInlet,
-                wantMacro ? 1 : 0, slip, qlink, stretch, params.tauRampMul);
+                wantMacro ? 1 : 0, slip, qlink, stretch, params.tauRampMul,
+                params.outletRho);
     };
     using T = std::true_type;
     using F = std::false_type;
@@ -1179,6 +1230,23 @@ cudaError_t launchApplyFlagEdits(DeviceLatticeView lattice, FPop* fOther,
         lattice.f, fOther, lattice.flags, d_editMask, ncells,
         lattice.dims.paddedCellCount(), nxny,
         lattice.dims.nx, lattice.dims.ny, lattice.dims.nz);
+    return cudaGetLastError();
+}
+
+cudaError_t launchBuildFlagEditMask(const std::uint8_t* oldFlagsPadded,
+                                    const std::uint8_t* newFlags,
+                                    std::uint8_t* d_editMask, int* d_editCount,
+                                    GridDims dims, cudaStream_t stream) {
+    const long long ncells = dims.cellCount();
+    if (ncells <= 0 || !oldFlagsPadded || !newFlags || !d_editMask || !d_editCount)
+        return cudaErrorInvalidValue;
+    // The wrapper owns zeroing the counter (same contract as the reductions).
+    if (auto err = cudaMemsetAsync(d_editCount, 0, sizeof(int), stream);
+        err != cudaSuccess)
+        return err;
+    const long long nxny = static_cast<long long>(dims.nx) * dims.ny;
+    buildFlagEditMaskKernel<<<gridFor(ncells), kBlock, 0, stream>>>(
+        oldFlagsPadded, newFlags, d_editMask, d_editCount, ncells, nxny);
     return cudaGetLastError();
 }
 

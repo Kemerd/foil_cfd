@@ -245,6 +245,15 @@ struct StepParams {
     /// the ramp can't ride the scalar `tau` above — it rides this instead. 1.0
     /// (no ramp) for the uniform/cascade modes, which ramp via `tau` directly.
     float tauRampMul  = 1.0f;
+    /// Outlet density anchor. 0 (the default, the app's setting) keeps the
+    /// plain zero-gradient outlet: it copies the upstream column and so has no
+    /// pressure reference, and the interior density settles wherever the
+    /// startup transient left it (with the equilibrium inlet, a level above
+    /// 1 lowers the delivered inflow speed by the same factor). A value > 0
+    /// shifts the copied populations by feq(outletRho - rho, u): density
+    /// pinned to outletRho, velocity and the non-equilibrium part unchanged
+    /// (a pressure outlet; the headless library sets 1).
+    float outletRho   = 0.0f;
 };
 
 /// @brief Result slot of the momentum-exchange force reduction: total lattice
@@ -445,6 +454,23 @@ cudaError_t launchInitFromMacroscopic(DeviceLatticeView lattice,
 cudaError_t launchApplyFlagEdits(DeviceLatticeView lattice, FPop* fOther,
                                  const std::uint8_t* d_editMask,
                                  cudaStream_t stream);
+
+/// @brief Device-side flag diff for MOVING geometry (a rotor re-voxelized at
+/// its new angle every few steps, foilcfd.h): compares the live PADDED flag
+/// field against a new UNPADDED one and writes the launchApplyFlagEdits mask
+/// (0 = unchanged, 1 = newly solid, 2 = newly fluid), counting the edited
+/// cells into *d_editCount. The host diff in LBMSolver::applyEditedFlags does
+/// the same job for interactive VG edits; this one keeps a per-few-steps
+/// geometry update off the PCIe bus entirely.
+/// @param oldFlagsPadded Live padded flag buffer (paddedCellCount() bytes).
+/// @param newFlags       New unpadded flag field (cellCount() bytes, device).
+/// @param d_editMask     Output mask, cellCount() bytes (device).
+/// @param d_editCount    Device int, zeroed by the wrapper, receives the count.
+/// @param dims           Real grid dimensions.
+cudaError_t launchBuildFlagEditMask(const std::uint8_t* oldFlagsPadded,
+                                    const std::uint8_t* newFlags,
+                                    std::uint8_t* d_editMask, int* d_editCount,
+                                    GridDims dims, cudaStream_t stream);
 
 /// @brief Particle advection entry point (plan 9.1): RK2-advect `count`
 /// particles through the trilinearly-sampled velocity field, handle inlet
