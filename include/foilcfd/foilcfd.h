@@ -182,7 +182,7 @@ extern "C" {
  *        layout or a function signature. Compare it with foilcfd_abi_version()
  *        at load time and refuse a mismatch.
  */
-#define FOILCFD_ABI_VERSION 1u
+#define FOILCFD_ABI_VERSION 2u
 
 /** @brief Opaque simulation handle. */
 typedef struct foilcfd_sim foilcfd_sim;
@@ -206,6 +206,16 @@ typedef enum foilcfd_side_walls {
     FOILCFD_SIDES_SLIP     = 0, /**< Free-slip walls (default; 3D bodies). */
     FOILCFD_SIDES_PERIODIC = 1  /**< Periodic span (2.5D sections). */
 } foilcfd_side_walls;
+
+/** @brief How walls (bodies and the ground) meet the flow. */
+typedef enum foilcfd_wall_treatment {
+    FOILCFD_WALLS_MODELLED    = 0, /**< Default: bounce-back plus the app's iMEM
+                                        wall model (law of the wall on the
+                                        velocity relative to each wall). */
+    FOILCFD_WALLS_BOUNCE_BACK = 1  /**< Plain half-way bounce-back (moving
+                                        walls keep Ladd's term): the library's
+                                        behaviour before ABI 2. */
+} foilcfd_wall_treatment;
 
 /** @brief Fields foilcfd_read_field can return. */
 typedef enum foilcfd_field {
@@ -243,6 +253,8 @@ typedef struct foilcfd_config {
                                           job scheduler exposed first). */
     char     device_uuid[48];        /**< Optional "GPU-xxxxxxxx-xxxx-..." UUID;
                                           wins over device_index when set. */
+    int32_t  wall_treatment;         /**< foilcfd_wall_treatment (default
+                                          FOILCFD_WALLS_MODELLED). */
 } foilcfd_config;
 
 /**
@@ -318,6 +330,13 @@ typedef struct foilcfd_info {
     int32_t  device_ordinal;     /**< CUDA device in use. */
     char     device_name[128];   /**< Device name. */
     double   world_to_tunnel[9]; /**< Row-major rotation: v_tunnel = R v_world. */
+    int32_t  wall_treatment;     /**< foilcfd_wall_treatment in use. */
+    int32_t  wall_model_cells;   /**< Fluid cells the wall model covers. */
+    double   wall_yplus_mean;    /**< Mean y+ of the wall model's sample points
+                                      over cells with attached flow, last update. */
+    double   wall_yplus_max;     /**< Largest such y+, last update. */
+    int32_t  wall_model_active;  /**< Cells with attached flow at the last update
+                                      (the rest run plain bounce-back). */
 } foilcfd_info;
 
 /* ------------------------------------------------------------------------ */
@@ -454,6 +473,75 @@ FOILCFD_API foilcfd_status foilcfd_read_field(foilcfd_sim* sim,
                                               foilcfd_field field,
                                               const int32_t box[6],
                                               float* out, size_t out_count);
+
+/* ------------------------------------------------------------------------ */
+/* Motion over time (between foilcfd_step calls, after the build)           */
+/* ------------------------------------------------------------------------ */
+/*
+ * The grid's time step is fixed at the build from the fastest speed the case
+ * names (inflow, ground, rotor tips, reference_speed_ms). A run whose speeds
+ * change over time gives that maximum at the build: the inflow (or
+ * reference_speed_ms) at its top speed, each rotor at its top omega. These
+ * calls then move the speeds below it. Every wall and the inlet follow the
+ * new value from the next step; the startup ramp still scales them while it
+ * runs.
+ */
+
+/**
+ * @brief Set the inflow speed [m/s] along the inflow direction given at the
+ *        build (the tunnel's +x). 0 <= speed_ms <= reference speed
+ *        (foilcfd_info::reference_speed_ms). A car accelerating on a road is
+ *        this together with foilcfd_set_ground at the same speed.
+ */
+FOILCFD_API foilcfd_status foilcfd_set_inflow_speed(foilcfd_sim* sim, double speed_ms);
+
+/*
+ * foilcfd_set_ground may also be called after the build, to change the ground
+ * velocity (enabled must stay as it was built; the speed must not pass the
+ * reference speed).
+ */
+
+/**
+ * @brief Change a rotor's angular velocity after the build. |omega_rads| must
+ *        not exceed the |omega| given to foilcfd_set_rotor before the build
+ *        (it set the time step and the re-voxelization period); the sign may
+ *        change. A pitch or yaw schedule of a whole body is a rotor whose
+ *        omega follows the schedule's slope.
+ */
+FOILCFD_API foilcfd_status foilcfd_set_rotor_speed(foilcfd_sim* sim, int32_t body,
+                                                   double omega_rads);
+
+/* ------------------------------------------------------------------------ */
+/* Surface loads per triangle (docs/SURFACE_LOADS.md)                       */
+/* ------------------------------------------------------------------------ */
+
+/**
+ * @brief Copy a body's triangles as placed (scale, rotation and translation
+ *        applied; a rotor at angle 0), world frame [m], 9 floats per
+ *        triangle in STL file order.
+ * @param out_count Floats available (>= 9 * foilcfd_body_info::triangles).
+ */
+FOILCFD_API foilcfd_status foilcfd_get_triangles(foilcfd_sim* sim, int32_t body,
+                                                 float* out, size_t out_count);
+
+/**
+ * @brief The air's force on each triangle of a body at the current step [N],
+ *        world frame, 3 doubles per triangle in STL file order. Each
+ *        bounce-back link's gauge momentum exchange (with the modelled wall
+ *        shear when the wall model is on) goes to the triangle nearest the
+ *        link midpoint; a rotor's links are taken back to its placed pose
+ *        first and their forces rotated back with them, so the forces belong
+ *        to the triangles of foilcfd_get_triangles. The forces of one call
+ *        sum to foilcfd_get_loads' force_n, less what @p unmapped_links
+ *        carried (links with no triangle within a few cells; 0 in a sane
+ *        run). Split into pressure and shear along each triangle's normal
+ *        as docs/SURFACE_LOADS.md describes.
+ * @param out_count      Doubles available (>= 3 * triangles).
+ * @param unmapped_links Optional: links no triangle was found for.
+ */
+FOILCFD_API foilcfd_status foilcfd_get_surface_forces(foilcfd_sim* sim, int32_t body,
+                                                      double* out, size_t out_count,
+                                                      int64_t* unmapped_links);
 
 #ifdef __cplusplus
 } /* extern "C" */
