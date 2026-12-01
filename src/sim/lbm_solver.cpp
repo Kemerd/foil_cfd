@@ -263,6 +263,13 @@ struct LBMSolver::Impl {
     bool          tripActive   = false;        ///< A band is uploaded + intensity>0.
     float         tripIntensity = 0.0f;        ///< Fluctuation amplitude (u_lat units).
 
+    // ---- post-collision callback (setPostCollisionHook) -------------------
+    // The headless library's body forces (actuator disks and lines) add their
+    // term to the freshly collided buffer here. Null for the app: stepN then
+    // runs exactly as it always has.
+    LBMSolver::PostCollisionHook postHook = nullptr; ///< Callback, or none.
+    void*                        postHookUser = nullptr; ///< Its context.
+
     /// @brief View over one buffer of cascade rung @p depth (0 = fine).
     DeviceLatticeView chainView(int depth, int which) const {
         const FineLevel* L = chain[depth];
@@ -1542,6 +1549,15 @@ cudaError_t LBMSolver::stepN(int n) {
                 return err3;
         }
 
+        // Post-collision callback (headless library body forces): enqueued
+        // on the same stream, on the buffer the next step pulls from. The
+        // callback keeps the ghosts of the cells it writes current itself.
+        if (s.postHook) {
+            if (auto err4 = s.postHook(s.view(1 - s.src), s.steps, s.postHookUser);
+                err4 != cudaSuccess)
+                return err4;
+        }
+
         // ---- N-level cascade coupling (graded refinement): advance the whole
         // refinement staircase recursively. chain[0] (the fine patch) couples
         // to the coarse grid here; advanceCascadeRung recurses into every
@@ -2691,6 +2707,12 @@ void LBMSolver::setWallNumerics(float oddTauMax, bool wallDensityLocal) {
     impl_->oddTauMax = (std::isfinite(oddTauMax) && oddTauMax > 0.5f && oddTauMax < 1e4f)
                            ? oddTauMax : 0.0f;
     impl_->wallDensityLocal = wallDensityLocal;
+}
+
+void LBMSolver::setPostCollisionHook(PostCollisionHook hook, void* user) {
+    // A null hook clears the context too, so a stale pointer never survives.
+    impl_->postHook = hook;
+    impl_->postHookUser = hook ? user : nullptr;
 }
 
 bool LBMSolver::replaceFlagsOnDevice(const std::uint8_t* d_newFlags,

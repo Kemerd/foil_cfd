@@ -449,6 +449,33 @@ public:
     ///                   own density instead of 1.
     void setWallNumerics(float oddTauMax, bool wallDensityLocal);
 
+    /// @brief Per-step callback run on the freshly collided buffer: the
+    /// headless library's body forces (actuator disks and lines,
+    /// src/lib/rotor_models.cuh) add their exact-difference-method term to
+    /// the post-collision populations here, every step, so the stream-collide
+    /// kernel itself never changes.
+    ///
+    /// Called inside stepN after each step's stream-collide, its z-ghost
+    /// refresh and the transition trip, before the ping-pong swap, on the
+    /// solver's stream. The callback only enqueues work on that stream and
+    /// must not synchronize it; it keeps any z-ghost copies of the cells it
+    /// writes current itself (the ghost refresh has already run).
+    /// @param fresh The buffer the step just wrote (the next step pulls from it).
+    /// @param step  Index of the step just taken: 0 for the first step after
+    ///              a cold start, i.e. stepCount() before the step counted it.
+    /// @param user  The pointer given to setPostCollisionHook.
+    /// @return cudaSuccess, or the error that stops the batch.
+    using PostCollisionHook = cudaError_t (*)(DeviceLatticeView fresh, long long step,
+                                              void* user);
+
+    /// @brief Install (or, with nullptr, remove) the post-collision callback.
+    /// Without one, which is the app's setting, stepN is bit-for-bit what it
+    /// was: the branch on a null pointer is all it costs. Survives reset()
+    /// and setFlags().
+    /// @param hook Callback, or nullptr for none.
+    /// @param user Passed back to every call; not owned.
+    void setPostCollisionHook(PostCollisionHook hook, void* user);
+
     /// @brief Change the inlet speed (lattice units, 0 .. kMaxULat) without
     /// touching the time step or tau: a run whose inflow follows a profile.
     /// The startup ramp, while it runs, still scales it. Out-of-range values
