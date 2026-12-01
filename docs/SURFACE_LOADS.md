@@ -1,11 +1,20 @@
-# Surface loads (`foilcfd_run`, `surface_loads: true`)
+# Surface loads (`foilcfd_run`, `surface_loads`)
 
 The aerodynamic load on every STL triangle of every body, in a small binary
 file per body, for a structural solver to apply as surface tractions. Written
-by `foilcfd_run` when the case sets `"surface_loads": true`. The numbers come
-from the C API (`foilcfd_get_triangles`, `foilcfd_get_surface_forces` in
-`include/foilcfd/foilcfd.h`); this note is the file format and what the
-numbers mean.
+by `foilcfd_run` when the case sets `"surface_loads"`:
+
+| value | what is written |
+|---|---|
+| `true` | one file per body, averaged over the run's averaging window (below) |
+| `{ "frames": N }` | the averaged file, plus the window cut into `N` time frames, one file per frame and body (see "Time frames") |
+| `{ "every_s": T }` | the same, with frames `T` seconds of simulated time long |
+| `false` or absent | nothing |
+
+The numbers come from the C API (`foilcfd_get_triangles`,
+`foilcfd_get_surface_forces` in `include/foilcfd/foilcfd.h`); this note is
+the file format and what the numbers mean. Bodies without geometry (an
+actuator disk or line, `rotor_model`) have no triangles and get no file.
 
 ## Where the files go
 
@@ -142,6 +151,60 @@ with the flow in real air at 1 mm cells measured -0.195 N on even steps and
 vortex shedding or blade passing, averages out over the window, so make the
 window cover several periods of whatever unsteadiness matters. `from_time_s`,
 `to_time_s` and `samples` say what was averaged.
+
+## Time frames
+
+With `{ "frames": N }` or `{ "every_s": T }` the averaging window is also cut
+into consecutive frames, so a structural solver can replay the load over
+time (Nihil's FEA studies do, and mark the peak). One file per frame and
+body:
+
+```
+<result path without .json>.body<i>.f<kkkk>.fsl
+```
+
+`<kkkk>` is the frame index, 0-based, zero-padded to four digits. Every frame
+file is an ordinary FOILSL01 file, the layout above unchanged: its
+`from_time_s` and `to_time_s` are the first and last load sample of the
+frame, `samples` how many it averaged. The result lists the frames:
+
+```json
+"surface_load_frames": [
+  { "index": 0, "t_s": 0.0465, "from_time_s": 0.031, "to_time_s": 0.062, "samples": 25,
+    "files": [ { "body": 0, "file": "run.body0.f0000.fsl" } ] }
+]
+```
+
+`t_s` is the middle of the frame, `(from_time_s + to_time_s) / 2`; `file` is
+relative to the result JSON's folder. Bodies without geometry are left out of
+`files`.
+
+How the window is cut. The window holds `W` load samples (the last
+`run.average_last_fraction` of them, the same samples the result's `mean`
+loads average):
+
+- `frames: N` (1 to 10000, at most `W`): frame `k` takes samples
+  `floor(k W / N)` to `floor((k + 1) W / N) - 1`, so frames differ by at most
+  one sample.
+- `every_s: T` (> 0): each frame takes `m = max(1, round(T / sample interval))`
+  consecutive samples; the last frame takes what is left. At most 10000
+  frames.
+
+Frames are means of whole samples and cover the window without a gap or an
+overlap, so the frames weighted by their `samples` average back to the
+window's mean: for each body,
+
+```
+sum_k samples_k * (sum of the frame k file's pressure_force_n + shear_force_n)
+  / sum_k samples_k  =  mean.force_n
+```
+
+to float rounding (records are float32), less what `unmapped_links`
+carried. The load samples are evenly spaced in time except the last one of a
+run, which may close a shorter step chunk, so this sample weighting is the
+time weighting of the run's `mean` too. To replay the whole run, startup
+included, set `run.average_last_fraction` to 1; the default 0.5 keeps the
+settled half.
 
 ## Reading it (C)
 
