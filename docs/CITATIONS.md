@@ -125,6 +125,24 @@ Beasley TM X-72843) carry over from the tables above and drive the FoilCFD
 VG-guidance overlay (Lin: VGs 5-10 h upstream of separation onset, h = 0.1-1.0
 delta99; Strausak: x/c ~ 0.07, +/-15 deg counter-rotating pairs, l = 3h).
 
+### Rotor models: actuator disk and actuator line (added 2026-12-01)
+
+References for the headless library's rotor models (`src/lib/rotor_models.cuh`,
+`foilcfd_add_actuator_disk` / `foilcfd_add_actuator_line`) and their GPU test
+(`tests/test_rotor_models.c`).
+
+| Citation | Use in FoilCFD |
+|---|---|
+| Kupershtokh, A.L., Medvedev, D.A., Karpov, D.I.: *On equations of state in a lattice Boltzmann method.* Comput. Math. Appl. 58(5), 965-974 (2009); DOI 10.1016/j.camwa.2009.02.024. | The exact difference method (EDM): a body force enters as f_q += feq(rho, u + F/rho) - feq(rho, u), the physical velocity is u + F/(2 rho). Every rotor-model force is added this way, in a separate post-collision kernel on a sparse cell list, so the stream-collide kernel is untouched. |
+| Sorensen, J.N., Shen, W.Z.: *Numerical modeling of wind turbine wakes.* J. Fluids Eng. 124(2), 393-399 (2002); DOI 10.1115/1.1471361. | The actuator line: blade forces from sampled velocity and 2-D polars, spread onto the grid with a 3-D Gaussian kernel eta = exp(-(d/eps)^2) / (eps^3 pi^1.5). |
+| Troldborg, N.: *Actuator line modeling of wind turbine wakes.* PhD thesis, Technical University of Denmark (2009). | Kernel width of about two cells and the rule that the tip move under one cell per step; the basis of the default epsilon (2 cells) and of the reference speed share 0.3 of the tip speed. |
+| Jha, P.K., Churchfield, M.J., Moriarty, P.J., Schmitz, S.: *Guidelines for volume force distributions within actuator line modeling of wind turbines on large-eddy simulation-type grids.* J. Sol. Energy Eng. 136(3), 031003 (2014); DOI 10.1115/1.4026252 (preprint OSTI 1122303). | Grid-based kernel widths (eps / dx near 2) and their effect on tip loading; why epsilon is given in cells and bounded to 1..8. |
+| Shen, W.Z., Mikkelsen, R., Sorensen, J.N., Bak, C.: *Tip loss corrections for wind turbine computations.* Wind Energy 8(4), 457-475 (2005); DOI 10.1002/we.153. | The optional tip factor F1 = (2/pi) acos(exp(-g B (R - r) / (2 r sin phi))), g = exp(-0.125 (B Omega R / U - 21)) + 0.1, applied to lift and drag (`tip_correction`). |
+| Viterna, L.A., Corrigan, R.D.: *Fixed pitch rotor performance of large horizontal axis wind turbines.* DOE/NASA Workshop on Large Horizontal Axis Wind Turbines, NASA CP-2230 (1982). | The post-stall polar: Cl = A1 sin 2a + A2 cos^2 a / sin a, Cd = B1 sin^2 a + B2 cos a, Cd_max = 1.11 + 0.018 AR, constants set for continuity at stall. |
+| Glauert, H.: *Airplane propellers.* In Durand, W.F. (ed.), Aerodynamic Theory, Vol. IV, Div. L. Springer (1935). | Axial momentum theory and blade-element momentum theory with Prandtl's tip loss: the BEMT the actuator-line test computes for comparison. |
+| Leishman, J.G.: *Principles of Helicopter Aerodynamics,* 2nd ed. Cambridge University Press (2006). | Momentum theory in hover and climb (v_i = -V/2 + sqrt(V^2/4 + T/(2 rho A))) and the figure of merit T^1.5 / P the disk tests compare; the reference-speed estimate of an actuator disk (the far-wake speed V + 2 v_i). |
+| Pereira, J.L.: *Hover and wind-tunnel testing of shrouded rotors for improved micro air vehicle design.* PhD thesis, University of Maryland (2008). | Ideal shrouded-rotor momentum theory: at equal power a shroud with exit-to-disk area ratio sigma gives (2 sigma)^(1/3) the open rotor's thrust, and the rotor carries 1/(2 sigma) of the total; the band of the ducted-disk test. |
+
 ## House findings worth citing internally
 
 - Quasi-2D span-periodic LBM domains never reach a stall break (lift keeps

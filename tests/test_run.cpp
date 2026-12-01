@@ -21,10 +21,20 @@
  *      rotor's surface-load header carries its omega and axis.
  *   3. Bad cases: a table whose times go back, a schedule that does not
  *      start at 0 and a wall_model that is not a boolean each exit 2 with a
- *      sentence naming the key.
+ *      sentence naming the key; so do bad rotor-model, history, frame and
+ *      field-frame keys.
+ *   5. Frames and a rotor model: a cube and an actuator disk with
+ *      history.every_s, surface_loads.frames and field_frames. The disk
+ *      reports the table's thrust and no surface file; the load history has
+ *      one entry per sample in every column; the surface-load frames cut the
+ *      averaging window as docs/SURFACE_LOADS.md says and their
+ *      sample-weighted mean is the body's mean force; the flow frames have
+ *      the layout docs/FIELD_FRAMES.md gives, the inflow speed upstream and
+ *      NaN inside the cube.
  *
  * Exit code 0 = pass.
  */
+#include <algorithm>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -306,6 +316,29 @@ void testRefusals(const std::string& runner, const fs::path& dir) {
          "start at 0"},
         {"wall", R"("wall_model": "yes",)", "wall_model"},
         {"speed", R"("motion": { "speed_ms": [[0, 5], [0.05, -1]] },)", "speed_ms"},
+        {"model_stl", R"("bodies": [ { "rotor_model": "disk", "stl": "box.stl",
+                      "rotor": { "rpm": 3000, "axis": [-1, 0, 0], "point_m": [0.1, 0.16, 0.16] },
+                      "disk": { "hub_radius_m": 0, "tip_radius_m": 0.05, "radial": [[0, 0, 0], [0.05, 1, 0]] } } ],)",
+         "does not apply to a rotor model"},
+        {"radial_row", R"("bodies": [ { "rotor_model": "disk",
+                      "rotor": { "rpm": 3000, "axis": [-1, 0, 0], "point_m": [0.1, 0.16, 0.16] },
+                      "disk": { "hub_radius_m": 0, "tip_radius_m": 0.05,
+                                "radial": [[0, 0, 0], [0.04, 1, 0], [0.03, 1, 0]] } } ],)",
+         "radial[2]"},
+        {"polar_key", R"("bodies": [ { "rotor_model": "line", "blades": 2,
+                      "rotor": { "rpm": 3000, "axis": [-1, 0, 0], "point_m": [0.1, 0.16, 0.16] },
+                      "sections": [[0.01, 0.01, 10], [0.05, 0.01, 5]],
+                      "polar": { "cl_alpha_per_rad": 6.28, "alpha0_deg": 0, "cd0": 0.01, "k": 0.01,
+                                 "alpha_stall_deg": 12 } } ],)",
+         "cl_max"},
+        {"disk_speed", R"("bodies": [ { "rotor_model": "disk",
+                      "rotor": { "rpm": [[0, 0], [0.01, 3000]], "axis": [-1, 0, 0], "point_m": [0.1, 0.16, 0.16] },
+                      "disk": { "hub_radius_m": 0, "tip_radius_m": 0.05, "radial": [[0, 0, 0], [0.05, 1, 0]] } } ],)",
+         "one number"},
+        {"line_key", R"("bodies": [ { "stl": "box.stl", "scale": 0.05, "blades": 2 } ],)", "needs rotor_model"},
+        {"history", R"("history": { "every_s": 0 },)", "history.every_s"},
+        {"frames", R"("surface_loads": { "frame": 4 },)", "surface_loads"},
+        {"field", R"("field_frames": { "every_s": 0.001, "downsample": 0 },)", "field_frames.downsample"},
     };
     for (const Bad& c : bad) {
         const std::string text = std::string(R"({ "foilcfd_case": 1, )") + c.extra
@@ -320,6 +353,205 @@ void testRefusals(const std::string& runner, const fs::path& dir) {
         const bool named = err && err->isString() && err->s.find(c.mention) != std::string::npos;
         if (err && err->isString()) std::printf("    (%s)\n", err->s.c_str());
         expect(rc == 2 && named, std::string("refused with exit 2, naming \"") + c.mention + "\"");
+    }
+}
+
+// ===========================================================================
+// 5. Frames, load history and a rotor model
+// ===========================================================================
+
+/// @brief IEEE 754 binary16 bits to float.
+float halfToFloat(std::uint16_t h) {
+    const int sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
+    float v;
+    if (exp == 0) v = std::ldexp(static_cast<float>(man), -24);
+    else if (exp == 31) v = man ? NAN : INFINITY;
+    else v = std::ldexp(static_cast<float>(man + 1024), exp - 25);
+    return sign ? -v : v;
+}
+
+/// @brief Sum of a FOILSL01 file's records (pressure + shear) into F.
+void surfaceSum(const std::string& b, double F[3]) {
+    F[0] = F[1] = F[2] = 0.0;
+    const auto nt = at<std::uint64_t>(b, 16);
+    for (std::uint64_t t = 0; t < nt && b.size() >= 128 + 52 * (t + 1); ++t) {
+        const std::size_t o = 128 + 52 * static_cast<std::size_t>(t);
+        for (int k = 0; k < 3; ++k) F[k] += at<float>(b, o + 28 + 4 * k) + at<float>(b, o + 40 + 4 * k);
+    }
+}
+
+void testFrames(const std::string& runner, const fs::path& dir) {
+    std::printf("Frames, load history and an actuator disk
+");
+    // The disk: dT/dr rising linearly to 2 N/m at the 6 cm tip, T = 0.06 N,
+    // a light swirl. It sits downstream of the cube.
+    writeText(dir / "frames.json", R"({
+  "foilcfd_case": 1,
+  "domain": { "cells": [96, 32, 32], "cell_size_m": 0.01 },
+  "air": { "kinematic_viscosity_m2s": 0.02 },
+  "inflow_ms": [10, 0, 0],
+  "bodies": [
+    { "name": "cube", "stl": "box.stl", "scale": 0.08, "translation_m": [0.3, 0.16, 0.16] },
+    { "name": "fan", "rotor_model": "disk",
+      "rotor": { "rpm": 3000, "axis": [-1, 0, 0], "point_m": [0.605, 0.16, 0.16] },
+      "disk": { "hub_radius_m": 0, "tip_radius_m": 0.06, "radial": [[0, 0, 0], [0.06, 2.0, 0.01]] } }
+  ],
+  "run": { "steps": 1600, "average_last_fraction": 0.75 },
+  "history": { "every_s": 0.008 },
+  "lattice": { "speed": 0.08 },
+  "surface_loads": { "frames": 5 },
+  "field_frames": { "every_s": 0.032, "downsample": 4 }
+})");
+    const fs::path out = dir / "frames_result.json";
+    const int rc = runCase(runner, dir / "frames.json", out);
+    expect(rc == 0, "the frames case runs (exit " + std::to_string(rc) + ")");
+    const Value r = readResult(out);
+    const double dt = numAt(r, {"run", "time_step_s"});
+    if (!(dt > 0.0)) {
+        expect(false, "the result has a time step");
+        return;
+    }
+    // ---- what the runner should have planned from the case ----
+    const auto every = static_cast<std::int64_t>(std::max(1.0, std::round(0.008 / dt)));
+    const std::int64_t samples = (1600 + every - 1) / every;
+    const auto window = static_cast<std::int64_t>(std::ceil(0.75 * static_cast<double>(samples)));
+    const auto fieldStep = static_cast<std::int64_t>(std::max(1.0, std::round(0.032 / dt)));
+    const std::int64_t fieldCount = 1600 / fieldStep;
+    std::printf("    dt %.6g s: %lld samples every %lld steps, window %lld, %lld flow frames every %lld steps
+", dt,
+                static_cast<long long>(samples), static_cast<long long>(every), static_cast<long long>(window),
+                static_cast<long long>(fieldCount), static_cast<long long>(fieldStep));
+
+    // ---- the disk ----
+    const Value* bodies = r.find("bodies");
+    const bool twoBodies = bodies && bodies->isArray() && bodies->a.size() == 2;
+    expect(twoBodies, "two bodies in the result");
+    if (!twoBodies) return;
+    const Value* model = bodies->a[1].find("rotor_model");
+    const double thrust = numAt(bodies->a[1], {"rotor", "thrust_n"});
+    std::printf("    disk thrust %.5f N (table 0.06)
+", thrust);
+    expect(model && model->isString() && model->s == "disk", "the disk is listed as rotor_model disk");
+    expect(std::fabs(thrust - 0.06) < 0.01 * 0.06, "the disk reports the table's thrust (1%)");
+
+    // ---- load history: columns of one entry per sample ----
+    const Value* lh = r.find("load_history");
+    bool lhOk = lh && lh->isObject();
+    auto colLen = [](const Value* v) -> std::int64_t {
+        return (v && v->isArray()) ? static_cast<std::int64_t>(v->a.size()) : -1;
+    };
+    if (lhOk) {
+        const Value* lb = lh->find("bodies");
+        lhOk = colLen(lh->find("step")) == samples && colLen(lh->find("time_s")) == samples && lb && lb->isArray()
+               && lb->a.size() == 2 && colLen(lb->a[0].find("force_n")) == samples
+               && colLen(lb->a[0].find("moment_nm")) == samples && colLen(lb->a[1].find("thrust_n")) == samples
+               && colLen(lb->a[1].find("torque_nm")) == samples && colLen(lb->a[1].find("shaft_power_w")) == samples
+               && std::fabs(numAt(*lh, {"every_s"}) - static_cast<double>(every) * dt) < 1e-8 * 0.008;
+    }
+    expect(lhOk, "load_history: every column holds one entry per sample, every_s is the sample interval");
+
+    // ---- surface-load frames ----
+    const Value* sl = r.find("surface_loads");
+    expect(sl && sl->isArray() && sl->a.size() == 1, "one averaged surface-load file (the disk has none)");
+    const Value* sf = r.find("surface_load_frames");
+    const bool fiveFrames = sf && sf->isArray() && sf->a.size() == 5;
+    expect(fiveFrames, "five surface-load frames are listed");
+    if (fiveFrames) {
+        double weighted[3] = {0, 0, 0};
+        std::int64_t total = 0;
+        bool cutOk = true, filesOk = true;
+        for (std::size_t k = 0; k < 5; ++k) {
+            const Value& fr = sf->a[k];
+            const auto want = static_cast<std::int64_t>((k + 1) * window / 5 - k * window / 5);
+            const auto got = static_cast<std::int64_t>(numAt(fr, {"samples"}));
+            cutOk = cutOk && got == want
+                    && std::fabs(numAt(fr, {"t_s"}) - 0.5 * (numAt(fr, {"from_time_s"}) + numAt(fr, {"to_time_s"})))
+                           < 1e-8 * numAt(fr, {"t_s"}); // the JSON keeps 10 digits
+            const Value* files = fr.find("files");
+            char name[64];
+            std::snprintf(name, sizeof name, "frames_result.body0.f%04d.fsl", static_cast<int>(k));
+            const Value* fname = (files && files->isArray() && files->a.size() == 1) ? files->a[0].find("file") : nullptr;
+            filesOk = filesOk && fname && fname->isString() && fname->s == name;
+            const std::string b = readAll(dir / name);
+            filesOk = filesOk && b.size() >= 128 && std::memcmp(b.data(), "FOILSL01", 8) == 0
+                      && static_cast<std::int64_t>(at<std::uint32_t>(b, 48)) == got;
+            double F[3];
+            surfaceSum(b, F);
+            for (int q = 0; q < 3; ++q) weighted[q] += static_cast<double>(got) * F[q];
+            total += got;
+        }
+        expect(cutOk && total == window, "the frames cut the window as floor(k W / N) and t_s is mid-frame");
+        expect(filesOk, "each frame names its body-0 file, a FOILSL01 file with its own sample count");
+        const Value* m = bodies->a[0].find("mean");
+        const Value* f = m ? m->find("force_n") : nullptr;
+        double mean[3] = {NAN, NAN, NAN};
+        if (f && f->isArray() && f->a.size() == 3)
+            for (int q = 0; q < 3; ++q) mean[q] = f->a[static_cast<std::size_t>(q)].n;
+        double err = 0.0;
+        for (int q = 0; q < 3; ++q) {
+            weighted[q] /= static_cast<double>(std::max<std::int64_t>(total, 1));
+            err += (weighted[q] - mean[q]) * (weighted[q] - mean[q]);
+        }
+        err = std::sqrt(err);
+        std::printf("    frames' weighted mean (%.5f, %.5f, %.5f) N, mean force (%.5f, %.5f, %.5f) N
+", weighted[0],
+                    weighted[1], weighted[2], mean[0], mean[1], mean[2]);
+        expect(std::isfinite(err) && mean[0] > 0.0 && err < 2e-3 * std::fabs(mean[0]) + 1e-6,
+               "the frames' sample-weighted mean is the body's mean force (0.2%)");
+    }
+
+    // ---- flow frames ----
+    const Value* ff = r.find("field_frames");
+    const Value* frames = ff ? ff->find("frames") : nullptr;
+    const bool countOk = frames && frames->isArray() && static_cast<std::int64_t>(frames->a.size()) == fieldCount;
+    expect(countOk, "the flow frames are listed, one per every_s");
+    if (!countOk || fieldCount < 1) return;
+    bool layoutOk = true;
+    for (std::int64_t k = 0; k < fieldCount; ++k) {
+        const Value& fr = frames->a[static_cast<std::size_t>(k)];
+        char name[64];
+        std::snprintf(name, sizeof name, "frames_result.field.f%04d.fff", static_cast<int>(k));
+        const Value* fname = fr.find("file");
+        const std::int64_t step = (k + 1) * fieldStep;
+        const std::string b = readAll(dir / name);
+        const std::size_t n = 24 * 8 * 8;
+        layoutOk = layoutOk && fname && fname->isString() && fname->s == name
+                   && static_cast<std::int64_t>(numAt(fr, {"step"})) == step && b.size() == 256 + 80 + 4 * n
+                   && std::memcmp(b.data(), "FOILFF01", 8) == 0 && at<std::uint32_t>(b, 8) == 1
+                   && at<std::uint32_t>(b, 12) == 256 && at<std::uint32_t>(b, 16) == 24
+                   && at<std::uint32_t>(b, 20) == 8 && at<std::uint32_t>(b, 24) == 8 && at<std::uint32_t>(b, 28) == 2
+                   && at<std::uint32_t>(b, 32) == 1 && at<std::uint32_t>(b, 36) == 4
+                   && at<std::uint32_t>(b, 40) == 96 && at<std::uint32_t>(b, 44) == 32
+                   && at<std::uint32_t>(b, 48) == 32 && at<std::uint32_t>(b, 52) == static_cast<std::uint32_t>(k)
+                   && std::fabs(at<double>(b, 56) - static_cast<double>(step) * dt) < 1e-8 * static_cast<double>(step) * dt
+                   && std::fabs(at<double>(b, 88) - 0.04) < 1e-12 && at<double>(b, 96) == 1.0
+                   && std::fabs(at<double>(b, 168) - 1.225) < 1e-12
+                   && at<std::uint64_t>(b, 176) == static_cast<std::uint64_t>(step)
+                   && std::strncmp(b.data() + 256, "speed_ms", 32) == 0
+                   && std::strncmp(b.data() + 296, "pressure_pa", 32) == 0;
+    }
+    expect(layoutOk, "every flow frame has the FOILFF01 layout: 24 x 8 x 8 cells, two binary16 quantities");
+    // The last frame: the block at the inlet's side carries the inflow,
+    // the block inside the cube (cells 28..31, 12..15, 12..15) is NaN.
+    char last[64];
+    std::snprintf(last, sizeof last, "frames_result.field.f%04d.fff", static_cast<int>(fieldCount - 1));
+    const std::string b = readAll(dir / last);
+    if (b.size() == 256 + 80 + 4 * 24 * 8 * 8) {
+        const std::size_t data = 256 + 80;
+        auto speedAt = [&](int i, int j, int k) {
+            return halfToFloat(at<std::uint16_t>(b, data + 2 * (static_cast<std::size_t>(i) + 24 * (j + 8 * k))));
+        };
+        auto pressureAt = [&](int i, int j, int k) {
+            return halfToFloat(
+                at<std::uint16_t>(b, data + 2 * 24 * 8 * 8 + 2 * (static_cast<std::size_t>(i) + 24 * (j + 8 * k))));
+        };
+        const float up = speedAt(1, 4, 4), in = speedAt(7, 3, 3), pin = pressureAt(7, 3, 3);
+        std::printf("    upstream block %.3f m/s, block inside the cube %g / %g
+", up, in, pin);
+        expect(std::fabs(up - 10.0f) < 1.0f, "the block near the inlet moves at the inflow (10%)");
+        expect(std::isnan(in) && std::isnan(pin), "the block inside the cube is NaN in both quantities");
+    } else {
+        expect(false, "the last flow frame is readable");
     }
 }
 
@@ -378,6 +610,7 @@ int main(int argc, char** argv) {
     testSchedules(runner, dir);
     testRefusals(runner, dir);
     testBuildInfo(runner, dir);
+    testFrames(runner, dir);
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

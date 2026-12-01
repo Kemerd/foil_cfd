@@ -320,12 +320,25 @@ the road follow a car accelerating, a rotor spins up, a body pitches through a s
 body's load can also come back per STL triangle, split into pressure and shear, for a
 structural solver ([docs/SURFACE_LOADS.md](docs/SURFACE_LOADS.md)).
 
+A rotor doesn't have to be geometry. An actuator disk (a radial table of thrust and torque)
+or an actuator line (blades, sections, a polar, Viterna past stall, an optional Shen tip
+factor) puts its load into the air as a body force, through the exact difference method on
+a sparse cell list after the collision: no voxelized blades, no tiny time step from a fast
+tip, and no cost at all when no model is added. Both report thrust, torque and power like a
+resolved rotor; the methods and their papers are in
+[include/foilcfd/foilcfd.h](include/foilcfd/foilcfd.h) ("Rotor models") and
+[docs/CITATIONS.md](docs/CITATIONS.md).
+
 `foilcfd_run` wraps it for scripts: a JSON case in, a JSON result out (with time tables for
-the dynamic cases and a binary surface-load file per body). Build it with the `lib-*`
+the dynamic cases, a load history on its own clock, a binary surface-load file per body,
+optionally cut into time frames, and downsampled flow frames in binary16,
+[docs/FIELD_FRAMES.md](docs/FIELD_FRAMES.md)). Build it with the `lib-*`
 presets ([BUILDING.md](BUILDING.md#headless-library-foilcfd-windows-and-linux)); `test_capi`
 is the C ABI's own test (a cube in a channel, moving grounds in resolved and real air, a
-spinning paddle, a cube at Re 80000, surface loads, speeds changed mid-run) and `test_run`
-runs `foilcfd_run` end to end on cases it writes.
+spinning paddle, a cube at Re 80000, surface loads, speeds changed mid-run),
+`test_rotor_models` checks the rotor models against momentum theory and a blade-element
+momentum solve (and that an idle model changes no bit), and `test_run` runs `foilcfd_run`
+end to end on cases it writes.
 
 ## Requirements
 

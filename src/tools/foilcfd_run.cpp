@@ -45,11 +45,42 @@
  *              "sample_every": S,                       (optional, ~200 samples)
  *              "average_last_fraction": 0.5,            (optional, (0, 1])
  *              "max_steps": 5000000 },                  (optional cap)
+ *     "history": { "every_s": T },                      (optional, not with sample_every)
  *     "lattice": { "speed": 0.08, "reference_speed_ms": 0 },  (optional)
  *     "wall_model": true | false,                       (optional, true)
- *     "surface_loads": true | false,                    (optional, false)
+ *     "surface_loads": true | false | { "frames": N } | { "every_s": T },
+ *                                                       (optional, false)
+ *     "field_frames": { "every_s": T, "downsample": d },  (optional)
  *     "device": { "index": -1, "uuid": "GPU-..." }      (optional)
  *   }
+ *
+ * Rotor models. A body with "rotor_model" has no STL: it is an actuator disk
+ * or an actuator line (foilcfd.h, "Rotor models"). stl, scale, rotation_*,
+ * translation_m and motion are refused on it; "rotor" gives its speed (rpm
+ * or omega_rads, not 0: the sign is the spin), axis and point_m, and takes
+ * no revoxelize_every.
+ *   - "rotor_model": "disk", "disk": { "hub_radius_m": r0, "tip_radius_m": R,
+ *       "radial": [[r_m, dT_dr_npm, dQ_dr_nmpm], ...],  (1 to 10000 rows, r
+ *                                                        strictly increasing
+ *                                                        within [r0, R])
+ *       "thickness_cells": 2 }                          (optional, 1 to 8)
+ *     The disk's speed is one number (its loading is one operating point).
+ *   - "rotor_model": "line", "blades": B (1 to 16),
+ *       "sections": [[r_m, chord_m, twist_deg], ...],   (2 to 1000 rows)
+ *       "polar": { "cl_alpha_per_rad", "alpha0_deg", "cd0", "k",
+ *                  "alpha_stall_deg", "cl_max" }        (all six required)
+ *         or "polars": [ {...}, ... ]                   (one per section row),
+ *       "epsilon_cells": 2, "tip_correction": false,    (optional)
+ *       "update_every": 1, "points_per_blade": 0        (optional)
+ *     The line's speed may be a table (a spin-up); its build speed is the
+ *     table's value of largest magnitude, whose sign is the spin.
+ * A rotor model reports thrust, torque and power like a resolved rotor, and
+ * has no triangles (no surface-load file).
+ *
+ * history.every_s sets the load-sample interval in simulated time (rounded
+ * to whole steps, at most 1e6 samples) and adds "load_history" to the
+ * result: per-sample columns of every body's force and moment, every
+ * rotor's thrust, torque and power, and the ground's force.
  *
  * Tables ("dynamic" runs). A table is [[t, value], ...]: times in seconds of
  * simulated time, from 0 up, strictly increasing, read piecewise-linearly
@@ -72,9 +103,17 @@
  * surface_loads: true writes one binary file per body with the load on each
  * STL triangle, averaged over the same window as the mean loads; the format
  * is docs/SURFACE_LOADS.md and the result's "surface_loads" lists the files.
+ * { "frames": N } or { "every_s": T } also cuts that window into time frames,
+ * one file per frame and body ("surface_load_frames", docs/SURFACE_LOADS.md,
+ * "Time frames").
+ *
+ * field_frames writes the flow (speed and gauge pressure, block means,
+ * binary16) every every_s of simulated time, one file per frame; the format
+ * is docs/FIELD_FRAMES.md and the result's "field_frames" lists the files.
  */
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -112,6 +151,18 @@ constexpr std::size_t kMaxTableRows = 10000;
 /// A rotation schedule's rotor is built this much faster than the table's
 /// steepest slope, so it can catch up after the startup ramp held it back.
 constexpr double kScheduleHeadroom = 1.25;
+
+/// Most frames of either kind a run writes (four-digit frame names).
+constexpr std::int64_t kMaxFrames = 10000;
+
+/// Most load samples a history{every_s} run keeps (each is a row of every
+/// body's loads in the result).
+constexpr std::int64_t kMaxHistorySamples = 1000000;
+
+/// What a body is (BodySpec::model).
+constexpr int kSpecStl = 0;  ///< An STL body.
+constexpr int kSpecDisk = 1; ///< An actuator disk.
+constexpr int kSpecLine = 2; ///< An actuator line.
 
 /// @brief A case-file problem (exit 2), worded for the person who wrote it.
 struct CaseError : std::runtime_error {
@@ -267,7 +318,189 @@ struct BodySpec {
     Table  omegaTable;            ///< Rotor speed over time [rad/s] (one row if constant).
     int    revoxEvery = 0;
     Table  angleTable;            ///< Rotation schedule [rad] (empty: none).
+
+    // ---- rotor model (model != kSpecStl); rotor is true for one ----------
+    int    model = kSpecStl;      ///< kSpecStl, kSpecDisk or kSpecLine.
+    double hub = 0.0, tip = 0.0;  ///< Disk radii [m].
+    double thick = 2.0;           ///< Disk thickness [cells].
+    std::vector<double> radial;   ///< Disk rows r_m, dT/dr, dQ/dr.
+    int    blades = 0;            ///< Line blade count.
+    std::vector<double> sections; ///< Line rows r_m, chord_m, twist_deg.
+    std::vector<foilcfd_polar> polars; ///< Line polar(s).
+    double eps = 2.0;             ///< Line Gaussian width [cells].
+    bool   tipCorrection = false; ///< Line: Shen et al. (2005) tip factor.
+    int    updateEvery = 1;       ///< Line: steps between force updates.
+    int    pointsPerBlade = 0;    ///< Line: 0 = automatic.
 };
+
+// ===========================================================================
+// Rotor-model case keys. Every row is checked here and the first bad one is
+// named by its JSON path (the library checks again and says the same).
+// ===========================================================================
+
+/// @brief A whole number within [lo, hi] at @p where.
+double wholeIn(const Value& v, const std::string& where, double lo, double hi) {
+    const double x = num(v, where);
+    if (x != std::floor(x) || x < lo || x > hi) {
+        char range[96];
+        std::snprintf(range, sizeof range, "a whole number from %.10g to %.10g", lo, hi);
+        throw CaseError(where + " must be " + range);
+    }
+    return x;
+}
+
+/// @brief A number within [lo, hi] at @p where.
+double numIn(const Value& v, const std::string& where, double lo, double hi) {
+    const double x = num(v, where);
+    if (x < lo || x > hi) {
+        char range[96];
+        std::snprintf(range, sizeof range, "from %.10g to %.10g", lo, hi);
+        throw CaseError(where + " must be " + range);
+    }
+    return x;
+}
+
+/// @brief A required key of an object.
+const Value& need(const Value& obj, const char* key, const std::string& where) {
+    const Value* v = obj.find(key);
+    if (!v) throw CaseError(where + "." + key + " is required");
+    return *v;
+}
+
+/// @brief A table of rows of three numbers, flattened row by row.
+/// @param shape The row as the error names it, e.g. "[r_m, chord_m, twist_deg]".
+std::vector<double> rows3(const Value& j, const std::string& where, std::size_t lo, std::size_t hi,
+                          const char* shape) {
+    if (!j.isArray() || j.a.size() < lo || j.a.size() > hi)
+        throw CaseError(where + " must be a table of " + std::to_string(lo) + " to " + std::to_string(hi)
+                        + " rows " + shape);
+    std::vector<double> out;
+    out.reserve(3 * j.a.size());
+    for (std::size_t i = 0; i < j.a.size(); ++i) {
+        const std::string wi = where + "[" + std::to_string(i) + "]";
+        const Value& row = j.a[i];
+        if (!row.isArray() || row.a.size() != 3) throw CaseError(wi + " must be " + shape);
+        for (std::size_t k = 0; k < 3; ++k) out.push_back(num(row.a[k], wi));
+    }
+    return out;
+}
+
+/// @brief One section polar (foilcfd_polar; every key required).
+foilcfd_polar polarFrom(const Value& j, const std::string& where) {
+    onlyKeys(j, where, {"cl_alpha_per_rad", "alpha0_deg", "cd0", "k", "alpha_stall_deg", "cl_max"});
+    foilcfd_polar p{};
+    const Value& cla = need(j, "cl_alpha_per_rad", where);
+    p.cl_alpha_per_rad = num(cla, where + ".cl_alpha_per_rad");
+    if (!(p.cl_alpha_per_rad > 0.0) || p.cl_alpha_per_rad > 20.0)
+        throw CaseError(where + ".cl_alpha_per_rad must be above 0 and at most 20");
+    p.alpha0_deg = numIn(need(j, "alpha0_deg", where), where + ".alpha0_deg", -30.0, 30.0);
+    p.cd0 = numIn(need(j, "cd0", where), where + ".cd0", 0.0, 2.0);
+    p.k = numIn(need(j, "k", where), where + ".k", 0.0, 10.0);
+    p.alpha_stall_deg = num(need(j, "alpha_stall_deg", where), where + ".alpha_stall_deg");
+    if (!(p.alpha_stall_deg > p.alpha0_deg) || p.alpha_stall_deg > 60.0
+        || p.alpha_stall_deg - p.alpha0_deg > 80.0)
+        throw CaseError(where + ".alpha_stall_deg must be above alpha0_deg, at most 60, and within 80 of alpha0_deg");
+    p.cl_max = num(need(j, "cl_max", where), where + ".cl_max");
+    if (!(p.cl_max > 0.0) || p.cl_max > 5.0) throw CaseError(where + ".cl_max must be above 0 and at most 5");
+    return p;
+}
+
+/// @brief Parse a body with "rotor_model" into @p s (see the file header).
+void parseModel(const Value& b, const std::string& w, BodySpec& s) {
+    const Value& rm = need(b, "rotor_model", w);
+    if (!rm.isString() || (rm.s != "disk" && rm.s != "line"))
+        throw CaseError(w + ".rotor_model must be \"disk\" or \"line\"");
+    s.model = rm.s == "disk" ? kSpecDisk : kSpecLine;
+    // ---- no geometry ----
+    for (const char* k : {"stl", "scale", "rotation_axis", "rotation_deg", "translation_m", "motion"})
+        if (b.find(k)) throw CaseError(w + "." + k + " does not apply to a rotor model (it has no geometry)");
+
+    // ---- rotor: speed, axis, point ----
+    const Value* r = b.find("rotor");
+    if (!r) throw CaseError(w + ".rotor is required for a rotor model (its speed, axis and point_m)");
+    const std::string wr = w + ".rotor";
+    onlyKeys(*r, wr, {"rpm", "omega_rads", "axis", "point_m"});
+    const Value* rpm = r->find("rpm");
+    const Value* om = r->find("omega_rads");
+    if ((rpm != nullptr) == (om != nullptr)) throw CaseError(wr + " needs exactly one of rpm and omega_rads");
+    const std::string ws = wr + (rpm ? ".rpm" : ".omega_rads");
+    if (s.model == kSpecDisk && !(rpm ? rpm : om)->isNumber())
+        throw CaseError(ws + " must be one number for an actuator disk (its loading is one operating point)");
+    s.omegaTable = rpm ? rotorSpeed(*rpm, ws, true) : rotorSpeed(*om, ws, false);
+    // Built for the value of largest magnitude; its sign is the spin.
+    double best = 0.0;
+    for (double v : s.omegaTable.v)
+        if (std::fabs(v) > std::fabs(best)) best = v;
+    if (!(std::fabs(best) > 0.0)) throw CaseError(ws + " must not be 0 for a rotor model (its sign is the spin)");
+    s.omega = best;
+    if (!optVec3(*r, "axis", wr, s.axis)) throw CaseError(wr + ".axis is required");
+    if (!optVec3(*r, "point_m", wr, s.point)) throw CaseError(wr + ".point_m is required");
+    if (!(std::sqrt(s.axis[0] * s.axis[0] + s.axis[1] * s.axis[1] + s.axis[2] * s.axis[2]) > 0.0))
+        throw CaseError(wr + ".axis must not be zero");
+    s.rotor = true;
+
+    if (s.model == kSpecDisk) {
+        // ---- actuator disk ----
+        for (const char* k : {"blades", "sections", "polar", "polars", "epsilon_cells", "tip_correction",
+                              "update_every", "points_per_blade"})
+            if (b.find(k)) throw CaseError(w + "." + k + " is an actuator line key (rotor_model is \"disk\")");
+        const std::string wd = w + ".disk";
+        const Value* d = b.find("disk");
+        if (!d) throw CaseError(wd + " is required for rotor_model \"disk\"");
+        onlyKeys(*d, wd, {"hub_radius_m", "tip_radius_m", "radial", "thickness_cells"});
+        s.hub = num(need(*d, "hub_radius_m", wd), wd + ".hub_radius_m");
+        s.tip = num(need(*d, "tip_radius_m", wd), wd + ".tip_radius_m");
+        if (s.hub < 0.0 || !(s.tip > s.hub) || s.tip > 1000.0)
+            throw CaseError(wd + " radii must satisfy 0 <= hub_radius_m < tip_radius_m <= 1000");
+        if (const Value* t = d->find("thickness_cells")) s.thick = numIn(*t, wd + ".thickness_cells", 1.0, 8.0);
+        s.radial = rows3(need(*d, "radial", wd), wd + ".radial", 1, 10000, "[r_m, dT_dr_npm, dQ_dr_nmpm]");
+        for (std::size_t i = 0; i < s.radial.size() / 3; ++i) {
+            const std::string wi = wd + ".radial[" + std::to_string(i) + "]";
+            const double rr = s.radial[3 * i];
+            if (rr < s.hub || rr > s.tip) throw CaseError(wi + ": r_m must lie within hub_radius_m and tip_radius_m");
+            if (i > 0 && !(rr > s.radial[3 * (i - 1)])) throw CaseError(wi + ": r_m must strictly increase");
+            if (std::fabs(s.radial[3 * i + 1]) > 1.0e7 || std::fabs(s.radial[3 * i + 2]) > 1.0e7)
+                throw CaseError(wi + ": dT_dr_npm and dQ_dr_nmpm must be within +-1e7");
+        }
+        return;
+    }
+
+    // ---- actuator line ----
+    if (b.find("disk")) throw CaseError(w + ".disk is an actuator disk key (rotor_model is \"line\")");
+    s.blades = static_cast<int>(wholeIn(need(b, "blades", w), w + ".blades", 1.0, 16.0));
+    s.sections = rows3(need(b, "sections", w), w + ".sections", 2, 1000, "[r_m, chord_m, twist_deg]");
+    const std::size_t rows = s.sections.size() / 3;
+    for (std::size_t i = 0; i < rows; ++i) {
+        const std::string wi = w + ".sections[" + std::to_string(i) + "]";
+        const double rr = s.sections[3 * i], chord = s.sections[3 * i + 1], twist = s.sections[3 * i + 2];
+        if (rr < 0.0 || rr > 1000.0) throw CaseError(wi + ": r_m must be 0 to 1000");
+        if (i > 0 && !(rr > s.sections[3 * (i - 1)])) throw CaseError(wi + ": r_m must strictly increase");
+        if (!(chord > 0.0) || chord > 100.0) throw CaseError(wi + ": chord_m must be above 0 and at most 100");
+        if (twist < -90.0 || twist > 90.0) throw CaseError(wi + ": twist_deg must be -90 to 90");
+    }
+    const Value* pol = b.find("polar");
+    const Value* pols = b.find("polars");
+    if ((pol != nullptr) == (pols != nullptr)) throw CaseError(w + " needs exactly one of polar and polars");
+    if (pol) {
+        s.polars.push_back(polarFrom(*pol, w + ".polar"));
+    } else {
+        if (!pols->isArray() || pols->a.size() != rows)
+            throw CaseError(w + ".polars must hold one polar per section row (" + std::to_string(rows) + ")");
+        for (std::size_t i = 0; i < rows; ++i)
+            s.polars.push_back(polarFrom(pols->a[i], w + ".polars[" + std::to_string(i) + "]"));
+    }
+    if (const Value* e = b.find("epsilon_cells")) s.eps = numIn(*e, w + ".epsilon_cells", 1.0, 8.0);
+    if (const Value* t = b.find("tip_correction")) {
+        if (!t->isBool()) throw CaseError(w + ".tip_correction must be true or false");
+        s.tipCorrection = t->b;
+    }
+    if (const Value* u = b.find("update_every"))
+        s.updateEvery = static_cast<int>(wholeIn(*u, w + ".update_every", 1.0, 1000.0));
+    if (const Value* p = b.find("points_per_blade")) {
+        s.pointsPerBlade = static_cast<int>(wholeIn(*p, w + ".points_per_blade", 0.0, 512.0));
+        if (s.pointsPerBlade == 1) throw CaseError(w + ".points_per_blade must be 0 (automatic) or 2 to 512");
+    }
+}
 
 /// @brief Per-sample loads of one body.
 struct Sample {
@@ -384,6 +617,115 @@ SurfaceSummary writeSurfaceFile(foilcfd_sim* sim, int32_t body, const BodySpec& 
     return out;
 }
 
+/// @brief IEEE 754 binary16 bits of @p f, rounded to nearest even. NaN is
+/// the quiet 0x7E00 (docs/FIELD_FRAMES.md); past 65504 is infinity.
+std::uint16_t toHalf(float f) {
+    std::uint32_t x;
+    std::memcpy(&x, &f, sizeof x);
+    const auto sign = static_cast<std::uint16_t>((x >> 16) & 0x8000u);
+    const std::uint32_t ax = x & 0x7fffffffu;
+    if (ax > 0x7f800000u) return 0x7E00u;                                  // NaN
+    if (ax >= 0x477ff000u) return static_cast<std::uint16_t>(sign | 0x7c00u); // rounds past 65504: inf
+    if (ax >= 0x38800000u) {
+        // Normal: rebias the exponent, keep 10 mantissa bits, round the 13
+        // dropped ones to nearest even (a carry moves into the exponent).
+        std::uint32_t h = ((ax >> 23) - 112u) << 10 | ((ax >> 13) & 0x3ffu);
+        const std::uint32_t rem = ax & 0x1fffu;
+        if (rem > 0x1000u || (rem == 0x1000u && (h & 1u))) ++h;
+        return static_cast<std::uint16_t>(sign | h);
+    }
+    if (ax <= 0x33000000u) return sign; // at most half the smallest subnormal: zero
+    // Subnormal: the value in units of 2^-24, rounded to nearest even.
+    const std::uint32_t m = (ax & 0x7fffffu) | 0x800000u;
+    const int e = static_cast<int>(ax >> 23) - 127; // -25 .. -15
+    const int shift = -(e + 1);                      // 14 .. 24
+    std::uint32_t h = m >> shift;
+    const std::uint32_t rem = m & ((1u << shift) - 1u);
+    const std::uint32_t half = 1u << (shift - 1);
+    if (rem > half || (rem == half && (h & 1u))) ++h;
+    return static_cast<std::uint16_t>(sign | h);
+}
+
+/// @brief Write @p bytes to @p file through a temporary and a rename.
+void writeFileAtomic(const fs::path& file, const std::string& bytes, const char* what) {
+    fs::path tmp = file;
+    tmp += ".part";
+    {
+        std::ofstream f(tmp, std::ios::binary | std::ios::trunc);
+        if (!f) throw RunError(std::string("cannot write the ") + what + " " + utf8(file));
+        f.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+        if (!f) throw RunError(std::string("cannot write the ") + what + " " + utf8(file));
+    }
+    std::error_code ec;
+    fs::rename(tmp, file, ec);
+    if (ec) throw RunError(std::string("cannot write the ") + what + " " + utf8(file) + ": " + ec.message());
+}
+
+/// @brief Frame file name suffix: ".f" and the index in four digits.
+std::string frameTag(std::int64_t index) {
+    char buf[32];
+    std::snprintf(buf, sizeof buf, ".f%04lld", static_cast<long long>(index));
+    return buf;
+}
+
+/// @brief Write one flow frame (docs/FIELD_FRAMES.md, FOILFF01) from the
+/// library's block means. @p vel and @p pres are scratch, reused.
+/// @param dims Receives the frame grid {nx, ny, nz}.
+void writeFieldFrame(foilcfd_sim* sim, const fs::path& file, int downsample, std::uint32_t index, double t,
+                     std::int64_t step, const foilcfd_info& info, const foilcfd_config& cfg,
+                     std::vector<float>& vel, std::vector<float>& pres, std::int32_t dims[3]) {
+    // ---- block means from the library ---------------------------------------
+    const std::size_t n = static_cast<std::size_t>(info.nx / downsample)
+                          * static_cast<std::size_t>(info.ny / downsample)
+                          * static_cast<std::size_t>(info.nz / downsample);
+    vel.resize(3 * n);
+    pres.resize(n);
+    check(foilcfd_read_field_blocks(sim, FOILCFD_FIELD_VELOCITY, downsample, vel.data(), vel.size(), dims), sim,
+          "field frame (velocity)");
+    check(foilcfd_read_field_blocks(sim, FOILCFD_FIELD_PRESSURE, downsample, pres.data(), pres.size(), nullptr),
+          sim, "field frame (pressure)");
+
+    // ---- header (256 bytes) -----------------------------------------------------
+    std::string buf;
+    buf.reserve(256 + 80 + 4 * n);
+    buf.append("FOILFF01", 8);
+    put<std::uint32_t>(buf, 1);   // version
+    put<std::uint32_t>(buf, 256); // header_bytes
+    for (int k = 0; k < 3; ++k) put<std::uint32_t>(buf, static_cast<std::uint32_t>(dims[k]));
+    put<std::uint32_t>(buf, 2); // quantity_count
+    put<std::uint32_t>(buf, 1); // value_type: binary16
+    put<std::uint32_t>(buf, static_cast<std::uint32_t>(downsample));
+    put<std::uint32_t>(buf, static_cast<std::uint32_t>(info.nx));
+    put<std::uint32_t>(buf, static_cast<std::uint32_t>(info.ny));
+    put<std::uint32_t>(buf, static_cast<std::uint32_t>(info.nz));
+    put<std::uint32_t>(buf, index);
+    put<double>(buf, t);
+    for (int k = 0; k < 3; ++k) put<double>(buf, cfg.domain_origin_m[k]);
+    put<double>(buf, info.cell_size_m * downsample);
+    for (int k = 0; k < 9; ++k) put<double>(buf, info.world_to_tunnel[k]);
+    put<double>(buf, cfg.air_density_kgm3);
+    put<std::uint64_t>(buf, static_cast<std::uint64_t>(step));
+    buf.append(72, '\0'); // reserved
+
+    // ---- quantity table (40 bytes each) --------------------------------------------
+    for (const char* name : {"speed_ms", "pressure_pa"}) {
+        char field[32] = {};
+        std::snprintf(field, sizeof field, "%s", name);
+        buf.append(field, sizeof field);
+        put<std::uint32_t>(buf, 1); // components
+        put<std::uint32_t>(buf, 0); // reserved
+    }
+
+    // ---- data: speed, then pressure, x fastest ------------------------------------
+    for (std::size_t i = 0; i < n; ++i) {
+        const float u = vel[3 * i], v = vel[3 * i + 1], w = vel[3 * i + 2];
+        const float s = std::sqrt(u * u + v * v + w * w); // NaN stays NaN
+        put<std::uint16_t>(buf, toHalf(s));
+    }
+    for (std::size_t i = 0; i < n; ++i) put<std::uint16_t>(buf, toHalf(pres[i]));
+    writeFileAtomic(file, buf, "field frame");
+}
+
 /// @brief Run one case and fill @p result. Throws CaseError / RunError.
 /// @param surfaceBase Path the surface-load files are named from
 ///        ("<base>.body<i>.fsl").
@@ -405,7 +747,7 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
     }
     onlyKeys(c, "case", {"foilcfd_case", "name", "domain", "air", "inflow_ms", "ground",
                          "bodies", "run", "lattice", "device", "wall_model",
-                         "surface_loads", "motion"});
+                         "surface_loads", "motion", "history", "field_frames"});
     const Value* schema = c.find("foilcfd_case");
     if (!schema || !schema->isNumber() || schema->n != kCaseSchema)
         throw CaseError("case.foilcfd_case must be 1 (this runner reads schema 1)");
@@ -459,10 +801,51 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
         if (!w->isBool()) throw CaseError("case.wall_model must be true or false");
         cfg.wall_treatment = w->b ? FOILCFD_WALLS_MODELLED : FOILCFD_WALLS_BOUNCE_BACK;
     }
+    // surface_loads: true / false, or a frame request ({frames} | {every_s})
+    // that also writes the averaged files (docs/SURFACE_LOADS.md).
     bool surfaceLoads = false;
+    std::int64_t surfFramesN = 0;  // frames: N
+    double surfFramesEvery = 0.0;  // every_s: T
     if (const Value* sl = c.find("surface_loads")) {
-        if (!sl->isBool()) throw CaseError("case.surface_loads must be true or false");
-        surfaceLoads = sl->b;
+        if (sl->isBool()) {
+            surfaceLoads = sl->b;
+        } else if (sl->isObject()) {
+            onlyKeys(*sl, "surface_loads", {"frames", "every_s"});
+            const Value* fr = sl->find("frames");
+            const Value* ev = sl->find("every_s");
+            if ((fr != nullptr) == (ev != nullptr))
+                throw CaseError("surface_loads needs exactly one of frames and every_s");
+            if (fr) surfFramesN = static_cast<std::int64_t>(wholeIn(*fr, "surface_loads.frames", 1.0,
+                                                                   static_cast<double>(kMaxFrames)));
+            if (ev) {
+                surfFramesEvery = num(*ev, "surface_loads.every_s");
+                if (!(surfFramesEvery > 0.0) || surfFramesEvery > 1.0e4)
+                    throw CaseError("surface_loads.every_s must be above 0 and at most 10000");
+            }
+            surfaceLoads = true;
+        } else {
+            throw CaseError("case.surface_loads must be true, false, {\"frames\": N} or {\"every_s\": T}");
+        }
+    }
+    const bool surfFrames = surfFramesN > 0 || surfFramesEvery > 0.0;
+    // history: the load-sample interval in seconds, and the columnar history.
+    double historyEvery = 0.0;
+    if (const Value* h = c.find("history")) {
+        onlyKeys(*h, "history", {"every_s"});
+        historyEvery = num(need(*h, "every_s", "history"), "history.every_s");
+        if (!(historyEvery > 0.0) || historyEvery > 1.0e4)
+            throw CaseError("history.every_s must be above 0 and at most 10000");
+    }
+    // field_frames: flow snapshots (docs/FIELD_FRAMES.md).
+    double fieldEvery = 0.0;
+    int fieldDown = 0;
+    if (const Value* ff = c.find("field_frames")) {
+        onlyKeys(*ff, "field_frames", {"every_s", "downsample"});
+        fieldEvery = num(need(*ff, "every_s", "field_frames"), "field_frames.every_s");
+        if (!(fieldEvery > 0.0) || fieldEvery > 1.0e4)
+            throw CaseError("field_frames.every_s must be above 0 and at most 10000");
+        fieldDown = static_cast<int>(wholeIn(need(*ff, "downsample", "field_frames"), "field_frames.downsample",
+                                             1.0, 64.0));
     }
     // motion: the body's speed over time
     Table speedTable;
@@ -512,10 +895,22 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
             const std::string w = "bodies[" + std::to_string(i) + "]";
             const Value& b = bs->a[i];
             onlyKeys(b, w, {"name", "stl", "scale", "rotation_axis", "rotation_deg",
-                            "translation_m", "moment_ref_m", "rotor", "motion"});
+                            "translation_m", "moment_ref_m", "rotor", "motion",
+                            "rotor_model", "disk", "blades", "sections", "polar", "polars",
+                            "epsilon_cells", "tip_correction", "update_every", "points_per_blade"});
             BodySpec s;
             const Value* nm = b.find("name");
             s.name = (nm && nm->isString()) ? nm->s : ("body " + std::to_string(i));
+            s.hasRef = optVec3(b, "moment_ref_m", w, s.ref);
+            // A rotor model: no STL, its own keys (parseModel).
+            if (b.find("rotor_model")) {
+                parseModel(b, w, s);
+                specs.push_back(s);
+                continue;
+            }
+            for (const char* k : {"disk", "blades", "sections", "polar", "polars", "epsilon_cells",
+                                  "tip_correction", "update_every", "points_per_blade"})
+                if (b.find(k)) throw CaseError(w + "." + k + " needs rotor_model");
             const Value* stl = b.find("stl");
             if (!stl || !stl->isString() || stl->s.empty()) throw CaseError(w + ".stl must name an STL file");
             fs::path p(reinterpret_cast<const char8_t*>(stl->s.c_str()));
@@ -527,7 +922,6 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
             optVec3(b, "rotation_axis", w, s.tr.rotation_axis);
             s.tr.rotation_deg = optNum(b, "rotation_deg", 0.0, w);
             optVec3(b, "translation_m", w, s.tr.translation_m);
-            s.hasRef = optVec3(b, "moment_ref_m", w, s.ref);
             if (const Value* r = b.find("rotor")) {
                 const std::string wr = w + ".rotor";
                 onlyKeys(*r, wr, {"rpm", "omega_rads", "axis", "point_m", "revoxelize_every"});
@@ -588,6 +982,8 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
         throw CaseError("run.max_steps must be a whole number from 1 to 1e9");
     double avgFrac = optNum(*run, "average_last_fraction", 0.5, "run");
     if (!(avgFrac > 0.0) || avgFrac > 1.0) throw CaseError("run.average_last_fraction must be in (0, 1]");
+    if (historyEvery > 0.0 && run->find("sample_every"))
+        throw CaseError("history.every_s and run.sample_every both set the load-sample interval; give one");
 
     // A speed table scales the inflow and the ground: built at the table's
     // largest speed (the time step must hold it), then set to the table.
@@ -613,9 +1009,40 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
     for (std::size_t i = 0; i < specs.size(); ++i) {
         const BodySpec& s = specs[i];
         int32_t idx = -1;
-        check(foilcfd_add_stl_file(sim, s.stlPath.c_str(), &s.tr, &idx), sim, ("body " + s.name).c_str());
+        const std::string what = "body " + s.name;
+        if (s.model == kSpecDisk) {
+            // Actuator disk: the tables are copied by the call.
+            foilcfd_actuator_disk d{};
+            d.struct_size = sizeof(d);
+            for (int k = 0; k < 3; ++k) { d.axis[k] = s.axis[k]; d.point_m[k] = s.point[k]; }
+            d.omega_rads = s.omega;
+            d.hub_radius_m = s.hub;
+            d.tip_radius_m = s.tip;
+            d.radial = s.radial.data();
+            d.radial_rows = static_cast<int32_t>(s.radial.size() / 3);
+            d.thickness_cells = s.thick;
+            check(foilcfd_add_actuator_disk(sim, &d, &idx), sim, what.c_str());
+        } else if (s.model == kSpecLine) {
+            // Actuator line.
+            foilcfd_actuator_line l{};
+            l.struct_size = sizeof(l);
+            for (int k = 0; k < 3; ++k) { l.axis[k] = s.axis[k]; l.point_m[k] = s.point[k]; }
+            l.omega_rads = s.omega;
+            l.blades = s.blades;
+            l.sections = s.sections.data();
+            l.section_rows = static_cast<int32_t>(s.sections.size() / 3);
+            l.polars = s.polars.data();
+            l.polar_count = static_cast<int32_t>(s.polars.size());
+            l.epsilon_cells = s.eps;
+            l.tip_correction = s.tipCorrection ? 1 : 0;
+            l.update_every = s.updateEvery;
+            l.points_per_blade = s.pointsPerBlade;
+            check(foilcfd_add_actuator_line(sim, &l, &idx), sim, what.c_str());
+        } else {
+            check(foilcfd_add_stl_file(sim, s.stlPath.c_str(), &s.tr, &idx), sim, what.c_str());
+        }
         if (s.hasRef) check(foilcfd_set_moment_reference(sim, idx, s.ref), sim, "moment point");
-        if (s.rotor || s.angleTable.on())
+        if (s.model == kSpecStl && (s.rotor || s.angleTable.on()))
             check(foilcfd_set_rotor(sim, idx, s.axis, s.point, s.omega, s.revoxEvery), sim, "rotor");
     }
     if (groundOn) check(foilcfd_set_ground(sim, 1, groundVel), sim, "ground");
@@ -638,6 +1065,25 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
         const double v = num(*se, "run.sample_every");
         if (v != std::floor(v) || v < 1) throw CaseError("run.sample_every must be a whole number of 1 or more");
         every = static_cast<int64_t>(v);
+    }
+    if (historyEvery > 0.0) {
+        // Whole steps, at least one; bounded so the result stays readable.
+        const double steps = std::max(1.0, std::round(historyEvery / info.time_step_s));
+        if (static_cast<double>(total) / steps > static_cast<double>(kMaxHistorySamples))
+            throw CaseError("history.every_s gives more than " + std::to_string(kMaxHistorySamples)
+                            + " load samples over this run; give a longer interval");
+        every = static_cast<int64_t>(steps);
+    }
+    // Field frames: every fieldStep steps from fieldStep on (docs/FIELD_FRAMES.md).
+    std::int64_t fieldStep = 0, fieldNext = 0;
+    if (fieldDown > 0) {
+        if (fieldDown > std::min({info.nx, info.ny, info.nz}))
+            throw CaseError("field_frames.downsample is larger than the smallest grid dimension");
+        fieldStep = static_cast<std::int64_t>(std::max(1.0, std::round(fieldEvery / info.time_step_s)));
+        if (total / fieldStep > kMaxFrames)
+            throw CaseError("field_frames.every_s gives more than " + std::to_string(kMaxFrames)
+                            + " frames over this run; give a longer interval");
+        fieldNext = fieldStep <= total ? fieldStep : 0; // 0: no frame left
     }
 
     // ---- motion ------------------------------------------------------------------
@@ -687,7 +1133,34 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
     std::vector<int64_t> surfMiss(surfaceLoads ? nb : 0, 0);
     std::size_t surfSamples = 0;
     double surfFrom = 0.0, surfTo = 0.0;
+    // Time frames: the window's W samples cut into consecutive runs; frameLast[k]
+    // is the last window sample of frame k (docs/SURFACE_LOADS.md, "Time frames").
+    const std::size_t window = static_cast<std::size_t>(nSamplesPlanned) - fromPlanned;
+    std::vector<std::size_t> frameLast;
+    if (surfFrames) {
+        if (surfFramesN > 0) {
+            if (static_cast<std::size_t>(surfFramesN) > window)
+                throw CaseError("surface_loads.frames is " + std::to_string(surfFramesN) + ", more than the "
+                                + std::to_string(window) + " load samples of the averaging window");
+            const auto N = static_cast<std::size_t>(surfFramesN);
+            for (std::size_t k = 0; k < N; ++k) frameLast.push_back((k + 1) * window / N - 1);
+        } else {
+            const double interval = static_cast<double>(every) * info.time_step_s;
+            const auto m = static_cast<std::size_t>(std::max(1.0, std::round(surfFramesEvery / interval)));
+            const std::size_t count = (window + m - 1) / m;
+            if (count > static_cast<std::size_t>(kMaxFrames))
+                throw CaseError("surface_loads.every_s gives more than " + std::to_string(kMaxFrames)
+                                + " frames; give a longer interval");
+            for (std::size_t k = 0; k < count; ++k) frameLast.push_back(std::min((k + 1) * m, window) - 1);
+        }
+    }
+    std::vector<std::vector<double>> frameSum(surfFrames ? nb : 0);
+    std::vector<int64_t> frameMiss(surfFrames ? nb : 0, 0);
+    std::size_t frameIndex = 0, frameSamples = 0;
+    double frameFrom = 0.0;
+    Value surfaceFrames = Value::array();
     for (std::size_t i = 0; i < surfSum.size(); ++i) {
+        if (specs[i].model != kSpecStl) continue; // a rotor model has no triangles
         foilcfd_body_info bi{};
         check(foilcfd_get_body_info(sim, static_cast<int32_t>(i), &bi), sim, "body info");
         const auto nt = static_cast<std::size_t>(bi.triangles);
@@ -698,6 +1171,7 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
         // last two steps, the pair the loads are averaged over.
         check(foilcfd_get_surface_forces(sim, static_cast<int32_t>(i), surfOne[i].data(), surfOne[i].size(), &miss),
               sim, "surface forces");
+        if (surfFrames) frameSum[i].assign(nt * 3, 0.0);
     }
 
     // ---- stepping with load samples ------------------------------------------
@@ -707,15 +1181,38 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
     Value history = Value::array();
     int64_t done = 0;
     const double dt = info.time_step_s;
+    Value fieldList = Value::array();
+    std::vector<float> fieldVel, fieldPres;
+    std::int32_t fieldDims[3] = {0, 0, 0};
+    std::int64_t fieldCount = 0;
     while (done < total) {
         const int64_t k = std::min(every, total - done);
-        // Motion runs in short chunks inside the sample interval.
+        // Motion runs in short chunks inside the sample interval; a chunk
+        // also ends at a field frame's step.
         for (int64_t inner = 0; inner < k;) {
-            const int64_t c = dynamic ? std::min<int64_t>(kMotionEvery, k - inner) : k - inner;
+            int64_t c = dynamic ? std::min<int64_t>(kMotionEvery, k - inner) : k - inner;
+            if (fieldNext > 0) c = std::min<int64_t>(c, fieldNext - (done + inner)); // fieldNext > done + inner
             if (dynamic)
                 applyMotion(static_cast<double>(done + inner) * dt, static_cast<double>(done + inner + c) * dt);
             check(foilcfd_step(sim, c), sim, "step");
             inner += c;
+            if (fieldNext > 0 && done + inner == fieldNext) {
+                // ---- a flow frame at this step ----
+                const fs::path file =
+                    fs::path(surfaceBase.native() + fs::path(".field" + frameTag(fieldCount) + ".fff").native());
+                writeFieldFrame(sim, file, fieldDown, static_cast<std::uint32_t>(fieldCount),
+                                static_cast<double>(fieldNext) * dt, fieldNext, info, cfg, fieldVel, fieldPres,
+                                fieldDims);
+                Value fr = Value::object();
+                fr.set("index", Value::number(static_cast<double>(fieldCount)));
+                fr.set("t_s", Value::number(static_cast<double>(fieldNext) * dt));
+                fr.set("step", Value::number(static_cast<double>(fieldNext)));
+                fr.set("file", Value::string(utf8(file.filename())));
+                fieldList.push(std::move(fr));
+                ++fieldCount;
+                fieldNext += fieldStep;
+                if (fieldNext > total) fieldNext = 0;
+            }
         }
         done += k;
         Value row = Value::object();
@@ -738,6 +1235,7 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
                     s.thrust = r.thrust_n; s.torque = r.torque_nm; s.power = r.shaft_power_w;
                     rb.set("thrust_n", Value::number(r.thrust_n));
                     rb.set("torque_nm", Value::number(r.torque_nm));
+                    rb.set("shaft_power_w", Value::number(r.shaft_power_w));
                     rb.set("omega_rads", Value::number(r.omega_rads));
                 } else {
                     rb.set("angle_deg", Value::number(r.angle_rad * 180.0 / 3.14159265358979323846));
@@ -757,17 +1255,57 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
         }
         // Surface loads inside the averaging window.
         if (surfaceLoads && sampleSteps.size() >= fromPlanned) {
+            const double now = static_cast<double>(done) * dt;
+            if (surfFrames && frameSamples == 0) frameFrom = now;
             for (std::size_t i = 0; i < nb; ++i) {
+                if (specs[i].model != kSpecStl) continue; // no triangles
                 int64_t miss = 0;
                 check(foilcfd_get_surface_forces(sim, static_cast<int32_t>(i), surfOne[i].data(),
                                                  surfOne[i].size(), &miss),
                       sim, "surface forces");
                 for (std::size_t q = 0; q < surfOne[i].size(); ++q) surfSum[i][q] += surfOne[i][q];
                 surfMiss[i] = std::max(surfMiss[i], miss);
+                if (surfFrames) {
+                    for (std::size_t q = 0; q < surfOne[i].size(); ++q) frameSum[i][q] += surfOne[i][q];
+                    frameMiss[i] = std::max(frameMiss[i], miss);
+                }
             }
-            if (surfSamples == 0) surfFrom = static_cast<double>(done) * dt;
-            surfTo = static_cast<double>(done) * dt;
+            if (surfSamples == 0) surfFrom = now;
+            surfTo = now;
             ++surfSamples;
+            // ---- a surface-load frame closes on its last window sample ----
+            if (surfFrames) {
+                ++frameSamples;
+                const std::size_t j = sampleSteps.size() - fromPlanned; // this sample in the window
+                if (frameIndex < frameLast.size() && j == frameLast[frameIndex]) {
+                    Value files = Value::array();
+                    for (std::size_t i = 0; i < nb; ++i) {
+                        if (specs[i].model != kSpecStl) continue;
+                        const fs::path file = fs::path(surfaceBase.native()
+                                                       + fs::path(".body" + std::to_string(i)
+                                                                  + frameTag(static_cast<std::int64_t>(frameIndex))
+                                                                  + ".fsl").native());
+                        writeSurfaceFile(sim, static_cast<int32_t>(i), specs[i], file, frameSum[i], frameSamples,
+                                         frameFrom, now, frameMiss[i], cfg.air_density_kgm3);
+                        Value f = Value::object();
+                        f.set("body", Value::number(static_cast<double>(i)));
+                        f.set("file", Value::string(utf8(file.filename())));
+                        files.push(std::move(f));
+                        std::fill(frameSum[i].begin(), frameSum[i].end(), 0.0);
+                        frameMiss[i] = 0;
+                    }
+                    Value fr = Value::object();
+                    fr.set("index", Value::number(static_cast<double>(frameIndex)));
+                    fr.set("t_s", Value::number(0.5 * (frameFrom + now)));
+                    fr.set("from_time_s", Value::number(frameFrom));
+                    fr.set("to_time_s", Value::number(now));
+                    fr.set("samples", Value::number(static_cast<double>(frameSamples)));
+                    fr.set("files", std::move(files));
+                    surfaceFrames.push(std::move(fr));
+                    ++frameIndex;
+                    frameSamples = 0;
+                }
+            }
         }
         history.push(std::move(row));
         sampleSteps.push_back(done);
@@ -822,6 +1360,10 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
     run_.set("device", Value::string(info.device_name));
     run_.set("wall_model", Value::boolean(info.wall_treatment == FOILCFD_WALLS_MODELLED));
     run_.set("dynamic", Value::boolean(dynamic));
+    if (info.rotor_models > 0) {
+        run_.set("rotor_models", Value::number(info.rotor_models));
+        run_.set("rotor_model_cells", Value::number(static_cast<double>(info.rotor_model_cells)));
+    }
     if (info.wall_treatment == FOILCFD_WALLS_MODELLED) {
         run_.set("wall_model_cells", Value::number(info.wall_model_cells));
         run_.set("wall_model_attached", Value::number(info.wall_model_active));
@@ -893,6 +1435,12 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
             mean.set("shaft_power_w", Value::number(m.power));
         }
         b.set("mean", std::move(mean));
+        if (s.model != kSpecStl) {
+            // A rotor model has no geometry to report.
+            b.set("rotor_model", Value::string(s.model == kSpecDisk ? "disk" : "line"));
+            bodiesOut.push(std::move(b));
+            continue;
+        }
         Value geo = Value::object();
         geo.set("triangles", Value::number(static_cast<double>(bi.triangles)));
         geo.set("open_edges", Value::number(static_cast<double>(bi.open_edges)));
@@ -917,6 +1465,7 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
     if (surfaceLoads) {
         Value files = Value::array();
         for (std::size_t i = 0; i < nb; ++i) {
+            if (specs[i].model != kSpecStl) continue; // a rotor model has no triangles
             const fs::path file = fs::path(surfaceBase.native() + fs::path(".body" + std::to_string(i) + ".fsl").native());
             const SurfaceSummary sum = writeSurfaceFile(sim, static_cast<int32_t>(i), specs[i], file, surfSum[i],
                                                         surfSamples, surfFrom, surfTo, surfMiss[i],
@@ -938,6 +1487,73 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
                                             + " wall links found no triangle; their force is in no surface record."));
         }
         result.set("surface_loads", std::move(files));
+        if (surfFrames) result.set("surface_load_frames", std::move(surfaceFrames));
+    }
+    if (historyEvery > 0.0) {
+        // ---- load_history: one column per quantity, one entry per sample ----
+        Value lh = Value::object();
+        lh.set("every_s", Value::number(static_cast<double>(every) * dt));
+        Value stepCol = Value::array(), timeCol = Value::array();
+        for (const int64_t st : sampleSteps) {
+            stepCol.push(Value::number(static_cast<double>(st)));
+            timeCol.push(Value::number(static_cast<double>(st) * dt));
+        }
+        lh.set("step", std::move(stepCol));
+        lh.set("time_s", std::move(timeCol));
+        Value lhBodies = Value::array();
+        for (std::size_t i = 0; i < nb; ++i) {
+            Value hb = Value::object();
+            hb.set("body", Value::number(static_cast<double>(i)));
+            hb.set("name", Value::string(specs[i].name));
+            Value fc = Value::array(), mc = Value::array();
+            for (const Sample& sm : hist[i]) {
+                fc.push(arr3(sm.force));
+                mc.push(arr3(sm.moment));
+            }
+            hb.set("force_n", std::move(fc));
+            hb.set("moment_nm", std::move(mc));
+            if (specs[i].rotor) {
+                Value tc = Value::array(), qc = Value::array(), pc = Value::array();
+                for (const Sample& sm : hist[i]) {
+                    tc.push(Value::number(sm.thrust));
+                    qc.push(Value::number(sm.torque));
+                    pc.push(Value::number(sm.power));
+                }
+                hb.set("thrust_n", std::move(tc));
+                hb.set("torque_nm", std::move(qc));
+                hb.set("shaft_power_w", std::move(pc));
+            }
+            lhBodies.push(std::move(hb));
+        }
+        lh.set("bodies", std::move(lhBodies));
+        if (groundOn) {
+            Value gc = Value::array();
+            for (const Sample& sm : groundHist) gc.push(arr3(sm.force));
+            lh.set("ground_force_n", std::move(gc));
+        }
+        result.set("load_history", std::move(lh));
+    }
+    if (fieldDown > 0) {
+        // ---- field_frames: the grid and the files (docs/FIELD_FRAMES.md) ----
+        Value ffo = Value::object();
+        ffo.set("every_s", Value::number(static_cast<double>(fieldStep) * dt));
+        ffo.set("downsample", Value::number(fieldDown));
+        Value fc = Value::array();
+        for (int k = 0; k < 3; ++k)
+            fc.push(Value::number(fieldCount > 0 ? fieldDims[k]
+                                                 : (k == 0 ? info.nx : k == 1 ? info.ny : info.nz) / fieldDown));
+        ffo.set("cells", std::move(fc));
+        ffo.set("origin_m", arr3(cfg.domain_origin_m));
+        ffo.set("cell_m", Value::number(info.cell_size_m * fieldDown));
+        Value rot = Value::array();
+        for (int k = 0; k < 9; ++k) rot.push(Value::number(info.world_to_tunnel[k]));
+        ffo.set("world_to_tunnel", std::move(rot));
+        Value qs = Value::array();
+        qs.push(Value::string("speed_ms"));
+        qs.push(Value::string("pressure_pa"));
+        ffo.set("quantities", std::move(qs));
+        ffo.set("frames", std::move(fieldList));
+        result.set("field_frames", std::move(ffo));
     }
     result.set("history", std::move(history));
     result.set("warnings", std::move(warnings));

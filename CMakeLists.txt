@@ -230,6 +230,21 @@ if(FOILCFD_BUILD_LIBRARY)
         target_link_libraries(test_capi PRIVATE m)
     endif()
 
+    # The rotor-model test (tests/test_rotor_models.c, ABI 3): actuator disk
+    # vs momentum theory, actuator line vs BEMT, an idle model changing no
+    # bit, ducted vs open disk.
+    add_executable(test_rotor_models tests/test_rotor_models.c)
+    target_link_libraries(test_rotor_models PRIVATE foilcfd_lib)
+    if(NOT MSVC)
+        target_link_libraries(test_rotor_models PRIVATE m)
+    endif()
+
+    # Cross-build bit identity (tests/test_bitident.c): ABI 2 calls only, so
+    # one executable records a field hash against one library build and
+    # compares it against another. Run by hand (it needs a recorded file).
+    add_executable(test_bitident tests/test_bitident.c)
+    target_link_libraries(test_bitident PRIVATE foilcfd_lib)
+
     # The runner's end-to-end check (tests/test_run.cpp): it starts
     # foilcfd_run on cases it writes and reads the results and the
     # surface-load files back.
@@ -237,10 +252,10 @@ if(FOILCFD_BUILD_LIBRARY)
     target_include_directories(test_run PRIVATE src/tools)
     add_dependencies(test_run foilcfd_run)
 
-    # One output folder for the three, per configuration, so the runner and
+    # One output folder for all of them, per configuration, so the runner and
     # the test find the library beside them on Windows (no PATH games) and
     # through $ORIGIN on Linux. The app's own output location is untouched.
-    foreach(t foilcfd_lib foilcfd_run test_capi test_run)
+    foreach(t foilcfd_lib foilcfd_run test_capi test_rotor_models test_bitident test_run)
         set_target_properties(${t} PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
@@ -276,6 +291,8 @@ endif()
 if(FOILCFD_BUILD_LIBRARY)
     add_test(NAME test_capi COMMAND test_capi)
     set_tests_properties(test_capi PROPERTIES LABELS "gpu" TIMEOUT 900)
+    add_test(NAME test_rotor_models COMMAND test_rotor_models)
+    set_tests_properties(test_rotor_models PROPERTIES LABELS "gpu" TIMEOUT 1800)
     add_test(NAME test_run COMMAND test_run $<TARGET_FILE:foilcfd_run> ${CMAKE_BINARY_DIR}/test_run_work)
     set_tests_properties(test_run PROPERTIES LABELS "gpu" TIMEOUT 900)
 endif()
