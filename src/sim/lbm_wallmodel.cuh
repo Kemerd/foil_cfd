@@ -41,6 +41,16 @@ inline constexpr float kWallModelEmaAlpha = 0.25f;
 inline constexpr float kWallModelFadeY0 = 3.0f;
 inline constexpr float kWallModelFadeY1 = 6.0f;
 
+/// van Driest damping constant A+ of the wall-cell eddy viscosity
+/// nu_t = kappa u_tau y (1 - e^(-y+/A+))^2 (van Driest 1956, the form the
+/// equilibrium wall models of Cabot & Moin 2000 and the LBM wall-modelled
+/// LES of Malaspinas & Sagaut 2014 / Haussmann et al. 2019 use).
+inline constexpr float kWallModelVanDriestA = 26.0f;
+
+/// Distance of a wall cell's centre from its half-way bounce-back wall, in
+/// cells of its level: where the first-layer eddy viscosity is evaluated.
+inline constexpr float kWallModelCellCentreY = 0.5f;
+
 /// @brief Device view of the wall-cell list (mirrors wall_model.h's SoA
 /// layout, uploaded once per geometry change). uTau is the only mutable
 /// member: it persists across updates as the EMA state.
@@ -62,6 +72,15 @@ struct WallModelParams {
     /// the law of the wall must see the viscosity the flow actually runs at
     /// or early u_tau estimates land in the wrong regime.
     float nuLat = 0.05f;
+    /// Viscosity the LAW OF THE WALL is solved with (lattice units of the
+    /// level, startup ramp included). 0 (the app's setting) uses nuLat. The
+    /// headless library passes the PHYSICAL viscosity (nu_lat_target): at
+    /// the tau clamp the grid runs on a raised viscosity so the scheme stays
+    /// stable, but the friction of a real boundary layer follows the real
+    /// air's viscosity, and y+ measured with the raised value lands the
+    /// sample in the viscous sublayer where the law turns into a laminar
+    /// gradient at the raised viscosity.
+    float nuLaw = 0.0f;
     /// Tangential speeds below this read as stagnation/separation: u_tau and
     /// u_w drop to zero and the cell degrades to plain bounce-back, exactly
     /// where the equilibrium wall law stops being meaningful anyway.
@@ -106,6 +125,12 @@ struct WallModelDeviceStats {
 ///                base + slip, so the arrays the stream-collide reads stay
 ///                the total wall velocity. Inactive (the app's case): a
 ///                still wall, and the arrays hold the slip alone.
+/// @param nut     Optional per-cell wall eddy viscosity (half bits, same
+///                layout as the slip arrays; WallSlipView::nut). When given,
+///                each listed cell gets kappa u_tau y_c (1 - e^(-y_c+/A+))^2
+///                at its centre (y_c = kWallModelCellCentreY), stored as at
+///                least the smallest positive half so a listed cell never
+///                reads as unlisted. Null: nothing is written.
 cudaError_t launchWallModelUpdate(WallCellListView list,
                                   DeviceLatticeView lattice,
                                   std::uint16_t* uwx, std::uint16_t* uwy,
@@ -113,6 +138,7 @@ cudaError_t launchWallModelUpdate(WallCellListView list,
                                   const WallModelParams& params,
                                   WallModelDeviceStats* d_stats,
                                   cudaStream_t stream,
-                                  WallSlipView base = WallSlipView{});
+                                  WallSlipView base = WallSlipView{},
+                                  std::uint16_t* nut = nullptr);
 
 } // namespace foilcfd

@@ -204,6 +204,17 @@ struct WallSlipView {
     const std::uint16_t* uwx = nullptr; ///< Slip x-velocity (half bits).
     const std::uint16_t* uwy = nullptr; ///< Slip y-velocity (half bits).
     const std::uint16_t* uwz = nullptr; ///< Slip z-velocity (half bits).
+    /// Optional wall-consistent eddy viscosity (half bits, lattice units of
+    /// this level, one entry per unpadded cell), written by the wall-model
+    /// update for every LISTED wall cell (WallModelParams / lbm_wallmodel.cuh).
+    /// Zero bits mean "not a modelled cell": the stream-collide keeps its
+    /// Smagorinsky term there. Any other value replaces the Smagorinsky eddy
+    /// viscosity on that wall cell, so the first fluid layer carries the
+    /// mixing-length viscosity of the modelled boundary layer instead of
+    /// (Cs dx)^2 |S|, which does not vanish at a wall and, at the tau clamp,
+    /// sits an order of magnitude above the molecular value. Null (the app's
+    /// setting) leaves every cell on Smagorinsky, bit-identical to before.
+    const std::uint16_t* nut = nullptr;
 
     /// @brief True when the wall model supplies a field this step.
     bool active() const { return uwx != nullptr && uwy != nullptr && uwz != nullptr; }

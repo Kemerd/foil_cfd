@@ -19,8 +19,10 @@
  *      both reversing with the spin (the moving-body path end to end).
  *   5. Real air (nu 1.5e-5) at millimetre cells, tau at its 0.5005 floor,
  *      with the wall model: a floor running with the flow carries under a
- *      fifth of the friction of the same floor at rest, and a cube at
- *      Re 80000 has a drag coefficient in the band of a bluff cube.
+ *      fifth of the friction of the same floor at rest, the floor at rest
+ *      carries flat-plate friction (between half the laminar Blasius value
+ *      and twice the turbulent 1/7-power value at its length), and a cube
+ *      at Re 80000 has a drag coefficient in the band of a bluff cube.
  *   6. Wall model on and off: reported, and a bad value refused.
  *   7. Surface forces: per-triangle forces sum to the body's force, the
  *      front face is pushed downstream, triangles come back placed.
@@ -368,8 +370,21 @@ static void test_ground(void) {
 /* ------------------------------------------------------------------------ */
 /* 5. Real air at millimetre cells (the RC-car regime)                      */
 /* ------------------------------------------------------------------------ */
+/* Flat-plate friction [N] on the test floor (96 x 24 cells at 1 mm, 10 m/s,
+   nu 1.5e-5, rho 1.225) from the plate-length Reynolds number:
+   laminar (Blasius)       Cf = 1.328 / sqrt(Re_L)
+   turbulent (1/7 power)   Cf = 0.074 / Re_L^(1/5)
+   F = Cf * 1/2 rho U^2 * area. */
+static double plate_friction(int turbulent) {
+    const double u = 10.0, nu = 1.5e-5, rho = 1.225, len = 0.096, span = 0.024;
+    const double re = u * len / nu;
+    const double cf = turbulent ? 0.074 / pow(re, 0.2) : 1.328 / sqrt(re);
+    return cf * 0.5 * rho * u * u * len * span;
+}
+
 static void test_air(void) {
     double fixedDrag, movingDrag, fixedBB, movingBB;
+    const double lamF = plate_friction(0), turbF = plate_friction(1);
     int32_t walls = -1, cells = -1;
     printf("Real air, 1 mm cells (nu 1.5e-5, tau at its floor)\n");
     fixedDrag = ground_drag_in(0.0, 1.5e-5, 0.001, 3200, 400, FOILCFD_WALLS_MODELLED, &walls, &cells);
@@ -378,6 +393,9 @@ static void test_air(void) {
            fixedDrag, movingDrag, (int)cells);
     expect(walls == FOILCFD_WALLS_MODELLED && cells > 0, "the wall model ran, on the floor's cells");
     expect(isfinite(fixedDrag) && fixedDrag > 0.0, "real air: a floor at rest is dragged downstream");
+    printf("    flat-plate theory: laminar %.5f N, turbulent %.5f N\n", lamF, turbF);
+    expect(isfinite(fixedDrag) && fixedDrag >= 0.5 * lamF && fixedDrag <= 2.0 * turbF,
+           "real air: the floor at rest carries flat-plate friction (half laminar to twice turbulent)");
     expect(isfinite(movingDrag) && fabs(movingDrag) < 0.2 * fabs(fixedDrag),
            "real air: a floor running with the flow carries under a fifth of that");
     fixedBB = ground_drag_in(0.0, 1.5e-5, 0.001, 3200, 400, FOILCFD_WALLS_BOUNCE_BACK, &walls, &cells);

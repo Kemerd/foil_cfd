@@ -733,6 +733,31 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
         tauEff = 0.5f * (tau0 + sqrtf(tau0 * tau0 + smagPrefactor * qbar * invRho));
     }
 
+    // ---- wall-consistent eddy viscosity on modelled wall cells ------------
+    // Smagorinsky's (Cs dx)^2 |S| does not vanish at a wall: in the first
+    // fluid layer |S| is the full wall shear, so near the tau clamp the
+    // eddy term outweighs the molecular viscosity by an order of magnitude
+    // and the bounce-back links exchange that inflated stress as skin
+    // friction (a laminar floor in real air at 1 mm cells read ten times
+    // Blasius). On a cell the wall model lists, the model's own mixing-
+    // length viscosity (kappa u_tau y D^2, van Driest damped, written by the
+    // wall-model update into slip.nut) replaces it, so the resolved stress
+    // in the first layer and the modelled wall stress describe one boundary
+    // layer. Only cells with a solid link read the field (uwLoaded), the
+    // same surface-only traffic the slip decode already pays.
+    if constexpr (WM) {
+        if (uwLoaded && slip.nut != nullptr) {
+            const std::uint16_t bits = slip.nut[cell];
+            if (bits != 0u) {
+                // fmaxf scrubs a NaN to 0; the upper bound (tau + 3) keeps a
+                // corrupt entry from freezing the cell's relaxation.
+                const float nutWall =
+                    fminf(fmaxf(__half2float(__ushort_as_half(bits)), 0.0f), 1.0f);
+                tauEff = tau0 + 3.0f * nutWall;
+            }
+        }
+    }
+
     // TRT relaxation rates: the even (viscous) rate carries the eddy
     // viscosity; the odd rate follows from the magic parameter
     // Lambda = (tau+ - 1/2)(tau- - 1/2), which pins the bounce-back wall to
