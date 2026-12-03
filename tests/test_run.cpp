@@ -31,6 +31,10 @@
  *      sample-weighted mean is the body's mean force; the flow frames have
  *      the layout docs/FIELD_FRAMES.md gives, the inflow speed upstream and
  *      NaN inside the cube.
+ *   6. Preview: a short case with a "preview" block. The result names the
+ *      preview file, and the file holds the FLV1 stream docs/LIVE.md gives:
+ *      a hello (kind 1, sequence 0) then one frame (kind 2) whose plane has
+ *      pixels and whose flags say it is a preview.
  *
  * Exit code 0 = pass.
  */
@@ -585,6 +589,65 @@ void testBuildInfo(const std::string& runner, const fs::path& dir) {
         std::printf("    (commit %s, CUDA %s, sm %s)\n", commit->s.c_str(), cuda->s.c_str(), archs->s.c_str());
 }
 
+// ===========================================================================
+// 6. Preview file (docs/LIVE.md, "Preview file")
+// ===========================================================================
+void testPreview(const std::string& runner, const fs::path& dir) {
+    std::printf("Preview file\n");
+    writeUnitBox(dir / "box.stl");
+    // ---- 400 steps of a cube in a channel: short, and long enough for the
+    //      runner to write at least its first and last pictures ----
+    writeText(dir / "preview.json", R"({
+  "foilcfd_case": 1,
+  "domain": { "cells": [64, 32, 32], "cell_size_m": 0.01 },
+  "air": { "kinematic_viscosity_m2s": 0.02 },
+  "inflow_ms": [10, 0, 0],
+  "bodies": [ { "name": "cube", "stl": "box.stl", "scale": 0.08, "translation_m": [0.2, 0.12, 0.12] } ],
+  "run": { "steps": 400 },
+  "lattice": { "speed": 0.08 },
+  "surface_loads": true,
+  "preview": { "every_s": 0.1, "quantity": "speed", "axis": "z", "max_pixels": 64 }
+})");
+    const fs::path out = dir / "preview_result.json";
+    const int rc = runCase(runner, dir / "preview.json", out);
+    expect(rc == 0, "the preview case runs (exit " + std::to_string(rc) + ")");
+    const Value r = readResult(out);
+    const Value* name = r.find("preview");
+    expect(name && name->isString() && name->s == "preview_result.preview.flv", "the result names the preview file");
+    const std::string b = readAll(dir / "preview_result.preview.flv");
+    expect(b.size() >= 16 && b.compare(0, 4, "FLV1") == 0, "the preview file starts with FLV1");
+    if (b.size() < 16) return;
+    // ---- envelope 1: the hello, sequence 0, a JSON object ----
+    const auto kind1 = at<std::uint16_t>(b, 6);
+    const auto len1 = at<std::uint32_t>(b, 8);
+    const auto seq1 = at<std::uint32_t>(b, 12);
+    expect(at<std::uint16_t>(b, 4) == 1 && kind1 == 1 && seq1 == 0, "the first message is the hello (version 1, sequence 0)");
+    const std::size_t o2 = 16 + static_cast<std::size_t>(len1);
+    bool helloOk = false;
+    try {
+        const Value h = foilcfd::json::parse(b.substr(16, len1));
+        const Value* mode = h.find("mode");
+        helloOk = numAt(h, {"foilcfd_live"}) == 1.0 && mode && mode->isString() && mode->s == "preview";
+    } catch (...) {
+        helloOk = false;
+    }
+    expect(helloOk, "the hello is JSON naming foilcfd_live 1 and mode preview");
+    // ---- envelope 2: the newest frame ----
+    expect(b.size() >= o2 + 16 + 128 && b.compare(o2, 4, "FLV1") == 0 && at<std::uint16_t>(b, o2 + 6) == 2,
+           "a frame follows the hello");
+    if (b.size() < o2 + 16 + 128) return;
+    const std::size_t f = o2 + 16;
+    const auto len2 = at<std::uint32_t>(b, o2 + 8);
+    const auto flags = at<std::uint32_t>(b, f + 40);
+    const auto bodies = at<std::uint32_t>(b, f + 44);
+    const auto n0 = at<std::uint32_t>(b, f + 56);
+    const auto n1 = at<std::uint32_t>(b, f + 60);
+    std::printf("    preview frame: %u x %u pixels, %u bodies, flags %u, %u bytes\n", n0, n1, bodies, flags, len2);
+    expect(n0 > 0 && n1 > 0 && n0 <= 64 && n1 <= 64, "the frame's plane has pixels, at most max_pixels a side");
+    expect((flags & 4u) != 0 && (flags & 8u) == 0, "the frame says preview and carries no velocity planes");
+    expect(bodies == 1 && o2 + 16 + len2 == b.size(), "one body, and the frame ends the file");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -606,6 +669,7 @@ int main(int argc, char** argv) {
     testRefusals(runner, dir);
     testBuildInfo(runner, dir);
     testFrames(runner, dir);
+    testPreview(runner, dir);
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

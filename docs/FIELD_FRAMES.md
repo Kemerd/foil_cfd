@@ -13,7 +13,8 @@ gauge pressure. Values are IEEE 754 half precision (binary16), so a frame of
 a 512 x 256 x 256 grid at `downsample` 4 is 2 MB. The numbers come from the C
 API (`foilcfd_read_field_blocks` in `include/foilcfd/foilcfd.h`); this note
 is the file format and what the numbers mean. Nihil converts these files to
-its own NVF volumes.
+its own NVF volumes. For one plane of the flow while a run goes on (a
+`preview` block, or the `foilcfd_live` tool), see [LIVE.md](LIVE.md).
 
 ## Case keys
 

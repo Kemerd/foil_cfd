@@ -787,6 +787,59 @@ FOILCFD_API foilcfd_status foilcfd_read_field_blocks(foilcfd_sim* sim, foilcfd_f
                                                      int32_t block, float* out,
                                                      size_t out_count, int32_t out_dims[3]);
 
+/* ------------------------------------------------------------------------ */
+/* Plane slices for live viewers (ABI 3, added with foilcfd_live)           */
+/* ------------------------------------------------------------------------ */
+/*
+ * A live viewer (src/tools/foilcfd_live.cpp, docs/LIVE.md) wants one plane of
+ * the flow many times a second. foilcfd_read_slice reduces that plane on the
+ * device and hands back binary16 values, so a 256 x 128 picture is 64 KiB on
+ * the bus instead of the megabytes a velocity box read would move. Adding a
+ * function changes no struct and no existing signature, so the ABI number
+ * stays 3; a host that wants it checks for the symbol.
+ */
+
+/** @brief What foilcfd_read_slice returns per pixel. */
+typedef enum foilcfd_slice_quantity {
+    FOILCFD_SLICE_SPEED     = 0, /**< Mean |u| over the pixel's fluid cells [m/s]. */
+    FOILCFD_SLICE_PRESSURE  = 1, /**< Mean gauge pressure [Pa]. */
+    FOILCFD_SLICE_VORTICITY = 2, /**< Mean vorticity component along the plane's
+                                      normal (+axis, right-handed) [1/s], from
+                                      central differences in the plane (one-sided
+                                      next to a wall). */
+    FOILCFD_SLICE_VELOCITY_A = 3, /**< Mean velocity component along the plane's
+                                       first in-plane axis [m/s] (y for axis 0,
+                                       x for axes 1 and 2): with VELOCITY_B, the
+                                       in-plane flow a viewer advects tracers in. */
+    FOILCFD_SLICE_VELOCITY_B = 4  /**< Mean velocity component along the plane's
+                                       second in-plane axis [m/s] (z for axes 0
+                                       and 1, y for axis 2). */
+} foilcfd_slice_quantity;
+
+/**
+ * @brief One plane of the flow, block-averaged on the device, as IEEE 754
+ *        binary16 bits.
+ *
+ * The plane is the cell layer @p index along grid axis @p axis (0 = x,
+ * 1 = y, 2 = z, tunnel frame). Its two in-plane axes, in order, are (y, z)
+ * for axis 0, (x, z) for axis 1 and (x, y) for axis 2; pixel (i, j) covers
+ * in-plane cells [i b, (i+1) b) x [j b, (j+1) b) and the pixel grid is
+ * floor(n / b) per in-plane axis, first axis fastest. Only plain fluid cells
+ * count; a pixel with none is the quiet NaN 0x7E00, a value past 65504 is
+ * infinity (the same conventions as docs/FIELD_FRAMES.md).
+ *
+ * @param quantity  foilcfd_slice_quantity.
+ * @param axis      0, 1 or 2.
+ * @param index     Cell layer, 0 .. n(axis) - 1.
+ * @param block     Cells per pixel edge, 1 .. 64, at most each in-plane size.
+ * @param out       Buffer of at least out_count binary16 values.
+ * @param out_count Values available (pixel count).
+ * @param out_dims  Optional: receives the pixel grid {n0, n1}.
+ */
+FOILCFD_API foilcfd_status foilcfd_read_slice(foilcfd_sim* sim, int32_t quantity, int32_t axis,
+                                              int32_t index, int32_t block, uint16_t* out,
+                                              size_t out_count, int32_t out_dims[2]);
+
 /**
  * @brief A 64-bit fingerprint of the solver state: every population of
  *        every real cell (bit patterns) and every cell flag, combined

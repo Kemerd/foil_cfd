@@ -222,6 +222,15 @@ if(FOILCFD_BUILD_LIBRARY)
     add_executable(foilcfd_run src/tools/foilcfd_run.cpp)
     target_link_libraries(foilcfd_run PRIVATE foilcfd_lib)
 
+    # The live front door: the same case, stepped without end, frames
+    # streamed to a viewer over stdout or a loopback socket (docs/LIVE.md).
+    find_package(Threads REQUIRED)
+    add_executable(foilcfd_live src/tools/foilcfd_live.cpp)
+    target_link_libraries(foilcfd_live PRIVATE foilcfd_lib Threads::Threads)
+    if(WIN32)
+        target_link_libraries(foilcfd_live PRIVATE ws2_32)
+    endif()
+
     # The C ABI test (tests/test_capi.c): cube in a channel, moving ground,
     # rotor. Lives with the library so a library-only build still has it.
     add_executable(test_capi tests/test_capi.c)
@@ -255,7 +264,7 @@ if(FOILCFD_BUILD_LIBRARY)
     # One output folder for all of them, per configuration, so the runner and
     # the test find the library beside them on Windows (no PATH games) and
     # through $ORIGIN on Linux. The app's own output location is untouched.
-    foreach(t foilcfd_lib foilcfd_run test_capi test_rotor_models test_bitident test_run)
+    foreach(t foilcfd_lib foilcfd_run foilcfd_live test_capi test_rotor_models test_bitident test_run)
         set_target_properties(${t} PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
@@ -270,7 +279,7 @@ if(FOILCFD_BUILD_LIBRARY)
     # `dev` adds the header and the Windows import library for a program
     # that links the C ABI itself. A plain `cmake --install` installs both;
     # `cmake --install <build> --component runtime` installs the first only.
-    install(TARGETS foilcfd_lib foilcfd_run
+    install(TARGETS foilcfd_lib foilcfd_run foilcfd_live
         RUNTIME DESTINATION bin COMPONENT runtime
         LIBRARY DESTINATION bin COMPONENT runtime
         ARCHIVE DESTINATION lib COMPONENT dev)

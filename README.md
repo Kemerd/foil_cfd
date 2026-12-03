@@ -331,8 +331,11 @@ resolved rotor; the methods and their papers are in
 
 `foilcfd_run` wraps it for scripts: a JSON case in, a JSON result out (with time tables for
 the dynamic cases, a load history on its own clock, a binary surface-load file per body,
-optionally cut into time frames, and downsampled flow frames in binary16,
-[docs/FIELD_FRAMES.md](docs/FIELD_FRAMES.md)). Build it with the `lib-*`
+optionally cut into time frames, downsampled flow frames in binary16,
+[docs/FIELD_FRAMES.md](docs/FIELD_FRAMES.md), and a preview file a host can show while the
+job runs). `foilcfd_live` runs a case without end and streams a plane of the flow, the
+loads and the surface pressure many times a second, taking commands back (pause, a rotor's
+speed, the inflow, the plane): [docs/LIVE.md](docs/LIVE.md). Build it with the `lib-*`
 presets ([BUILDING.md](BUILDING.md#headless-library-foilcfd-windows-and-linux)); `test_capi`
 is the C ABI's own test (a cube in a channel, moving grounds in resolved and real air, a
 spinning paddle, a cube at Re 80000, surface loads, speeds changed mid-run),

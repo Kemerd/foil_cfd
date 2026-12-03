@@ -516,6 +516,90 @@ __global__ void blockMeansKernel(const float* __restrict__ u, const float* __res
     dst[4 * nOut + i] = static_cast<float>(n);
 }
 
+// ===========================================================================
+// Plane slices for live viewers (foilcfd_read_slice). One thread per output
+// pixel; the plane is one cell thick, so a pixel is at most 64 x 64 cells
+// and the loop stays short. Values leave the device as binary16 bits so the
+// copy a viewer pays for every frame is two bytes a pixel.
+// ===========================================================================
+
+/// @brief Cell index of in-plane coordinates (a, b) on layer @p k of a plane
+/// whose normal is @p axis (in-plane axes as in foilcfd_read_slice).
+__device__ __forceinline__ long long sliceCell(const GridDims& d, int axis, int a, int b, int k) {
+    int x, y, z;
+    if (axis == 0) { x = k; y = a; z = b; }
+    else if (axis == 1) { x = a; y = k; z = b; }
+    else { x = a; y = b; z = k; }
+    return static_cast<long long>(x) + static_cast<long long>(d.nx) * (y + static_cast<long long>(d.ny) * z);
+}
+
+/// @brief Derivative of @p f along in-plane direction (da, db) at (a, b):
+/// central between two fluid neighbours, one-sided next to a wall or the
+/// grid's edge. False when neither neighbour is fluid.
+__device__ __forceinline__ bool slicePartial(const float* __restrict__ f, const std::uint8_t* __restrict__ flags,
+                                             const GridDims& d, int axis, int a, int b, int k, int da, int db,
+                                             int na, int nb, float& out) {
+    const float c = f[sliceCell(d, axis, a, b, k)];
+    const int ap = a + da, bp = b + db, am = a - da, bm = b - db;
+    const bool hasP = ap >= 0 && ap < na && bp >= 0 && bp < nb && flags[sliceCell(d, axis, ap, bp, k)] == kFluid;
+    const bool hasM = am >= 0 && am < na && bm >= 0 && bm < nb && flags[sliceCell(d, axis, am, bm, k)] == kFluid;
+    if (hasP && hasM) {
+        out = 0.5f * (f[sliceCell(d, axis, ap, bp, k)] - f[sliceCell(d, axis, am, bm, k)]);
+        return true;
+    }
+    if (hasP) { out = f[sliceCell(d, axis, ap, bp, k)] - c; return true; }
+    if (hasM) { out = c - f[sliceCell(d, axis, am, bm, k)]; return true; }
+    return false;
+}
+
+__global__ void sliceBlocksKernel(const float* __restrict__ u, const float* __restrict__ v,
+                                  const float* __restrict__ w, const float* __restrict__ rho,
+                                  const std::uint8_t* __restrict__ flags, GridDims dims, int quantity,
+                                  int axis, int index, int block, int n0, int n1, SliceScales s,
+                                  std::uint16_t* __restrict__ dst) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= static_cast<long long>(n0) * n1) return;
+    const int p0 = static_cast<int>(i % n0);
+    const int p1 = static_cast<int>(i / n0);
+    // ---- in-plane extents of the grid (the normal axis is left out) ----
+    const int na = axis == 0 ? dims.ny : dims.nx;
+    const int nb = axis == 2 ? dims.ny : dims.nz;
+    // ---- the two in-plane velocity components, in the plane's (a, b) order,
+    //      so the normal vorticity is d(vb)/da - d(va)/db, right-handed ----
+    const float* va = axis == 0 ? v : u;
+    const float* vb = axis == 2 ? v : w;
+    double sum = 0.0;
+    int n = 0;
+    for (int b = p1 * block; b < (p1 + 1) * block; ++b)
+        for (int a = p0 * block; a < (p0 + 1) * block; ++a) {
+            const long long c = sliceCell(dims, axis, a, b, index);
+            if (flags[c] != kFluid) continue;
+            float val;
+            if (quantity == 0) {
+                const float x = u[c], y = v[c], z = w[c];
+                val = sqrtf(x * x + y * y + z * z) * s.velocity;
+            } else if (quantity == 1) {
+                val = (rho[c] - 1.0f) * s.pressure;
+            } else if (quantity == 3) {
+                // ---- the in-plane flow, first axis: what a tracer moves by ----
+                val = va[c] * s.velocity;
+            } else if (quantity == 4) {
+                // ---- the in-plane flow, second axis ----
+                val = vb[c] * s.velocity;
+            } else {
+                float dvb = 0.0f, dva = 0.0f;
+                if (!slicePartial(vb, flags, dims, axis, a, b, index, 1, 0, na, nb, dvb)) continue;
+                if (!slicePartial(va, flags, dims, axis, a, b, index, 0, 1, na, nb, dva)) continue;
+                // ---- the axis-1 plane runs (x, z), a left-handed pair seen
+                //      along +y: flip so the sign is the +y component ----
+                val = (dvb - dva) * s.vorticity * (axis == 1 ? -1.0f : 1.0f);
+            }
+            sum += val;
+            ++n;
+        }
+    dst[i] = n > 0 ? __half_as_ushort(__float2half_rn(static_cast<float>(sum / n))) : static_cast<std::uint16_t>(0x7E00u);
+}
+
 /// @brief splitmix64 finalizer (Steele, Lea & Flood 2014): a cheap, well
 /// mixing 64-bit hash step.
 __device__ __forceinline__ unsigned long long mix64(unsigned long long x) {
@@ -658,6 +742,27 @@ cudaError_t launchBlockMeans(const float* u, const float* v, const float* w,
         return cudaErrorInvalidValue;
     blockMeansKernel<<<blocksFor(out.cellCount()), kBlock, 0, stream>>>(
         u, v, w, rho, flags, dims, block, out, dst);
+    return cudaGetLastError();
+}
+
+cudaError_t launchSliceBlocks(const float* u, const float* v, const float* w,
+                              const float* rho, const std::uint8_t* flags,
+                              GridDims dims, int quantity, int axis, int index,
+                              int block, int n0, int n1, SliceScales scales,
+                              std::uint16_t* dst, cudaStream_t stream) {
+    // ---- cheap guards: the C API checked the request, this keeps a wrong
+    //      internal caller from reading past the grid ----
+    if (!u || !v || !w || !rho || !flags || !dst || quantity < 0 || quantity > 4 || axis < 0 || axis > 2
+        || block < 1 || n0 < 1 || n1 < 1)
+        return cudaErrorInvalidValue;
+    const int nNormal = axis == 0 ? dims.nx : axis == 1 ? dims.ny : dims.nz;
+    const int na = axis == 0 ? dims.ny : dims.nx;
+    const int nb = axis == 2 ? dims.ny : dims.nz;
+    if (index < 0 || index >= nNormal || static_cast<long long>(n0) * block > na
+        || static_cast<long long>(n1) * block > nb)
+        return cudaErrorInvalidValue;
+    sliceBlocksKernel<<<blocksFor(static_cast<long long>(n0) * n1), kBlock, 0, stream>>>(
+        u, v, w, rho, flags, dims, quantity, axis, index, block, n0, n1, scales, dst);
     return cudaGetLastError();
 }
 

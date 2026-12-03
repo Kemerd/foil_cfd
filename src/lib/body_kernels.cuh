@@ -192,6 +192,28 @@ cudaError_t launchBlockMeans(const float* u, const float* v, const float* w,
                              GridDims dims, int block, GridDims out, float* dst,
                              cudaStream_t stream);
 
+/// @brief SI factors a plane slice applies on the device (foilcfd_read_slice).
+struct SliceScales {
+    float velocity = 1.0f;  ///< dx / dt: lattice speed to m/s.
+    float pressure = 0.0f;  ///< rho_phys (dx/dt)^2 / 3: (rho - 1) to Pa.
+    float vorticity = 1.0f; ///< 1 / dt: lattice velocity per cell to 1/s.
+};
+
+/// @brief Block means of one plane of the macroscopic fields, written as
+/// binary16 bits (foilcfd_read_slice). One thread per pixel loops over its
+/// block x block cells of the layer @p index along @p axis; only plain fluid
+/// cells count, a pixel with none is the quiet NaN 0x7E00.
+/// @param quantity 0 speed, 1 gauge pressure, 2 vorticity along the normal,
+///                 3 / 4 the velocity component along the first / second
+///                 in-plane axis.
+/// @param axis     Plane normal: 0 x, 1 y, 2 z.
+/// @param n0,n1    Pixel grid (in-plane axes in the order of the header).
+cudaError_t launchSliceBlocks(const float* u, const float* v, const float* w,
+                              const float* rho, const std::uint8_t* flags,
+                              GridDims dims, int quantity, int axis, int index,
+                              int block, int n0, int n1, SliceScales scales,
+                              std::uint16_t* dst, cudaStream_t stream);
+
 /// @brief Order-independent 64-bit fingerprint of a lattice buffer: every
 /// real cell's flag byte and the bit patterns of its kQ populations are
 /// mixed per cell (splitmix64), and the per-cell hashes are summed modulo

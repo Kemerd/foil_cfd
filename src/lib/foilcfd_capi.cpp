@@ -346,6 +346,8 @@ struct foilcfd_sim {
     double* dLoadsPre = nullptr;   ///< The step before the call's last (pair average).
     float*  dGather = nullptr;
     std::size_t gatherCap = 0;
+    std::uint16_t* dSlice = nullptr;     ///< foilcfd_read_slice staging (binary16 pixels).
+    std::size_t sliceCap = 0;
 
     // ---- motion over time ----
     std::vector<lib::OwnerMotion> hMotion; ///< Host copy of dMotion.
@@ -414,6 +416,7 @@ struct foilcfd_sim {
         cudaFree(dRefs); dRefs = nullptr;
         cudaFree(dLoads); dLoads = nullptr;
         cudaFree(dGather); dGather = nullptr; gatherCap = 0;
+        cudaFree(dSlice); dSlice = nullptr; sliceCap = 0;
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         built = false;
     }
@@ -2775,6 +2778,55 @@ FOILCFD_API foilcfd_status foilcfd_read_field_blocks(foilcfd_sim* sim, foilcfd_f
             }
         }
         if (out_dims) { out_dims[0] = od.nx; out_dims[1] = od.ny; out_dims[2] = od.nz; }
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_read_slice(foilcfd_sim* sim, std::int32_t quantity, std::int32_t axis,
+                                              std::int32_t index, std::int32_t block, std::uint16_t* out,
+                                              size_t out_count, std::int32_t out_dims[2]) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        // ---- the request: every number a viewer sends is checked here ----
+        if (!sim->built) raise(FOILCFD_ERR_STATE, "no slice before the first step");
+        if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
+        if (quantity < FOILCFD_SLICE_SPEED || quantity > FOILCFD_SLICE_VELOCITY_B)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "quantity must be speed (0), pressure (1), vorticity (2), velocity_a (3) or velocity_b (4)");
+        if (axis < 0 || axis > 2) raise(FOILCFD_ERR_INVALID_ARGUMENT, "axis must be 0 (x), 1 (y) or 2 (z)");
+        const int nNormal = axis == 0 ? sim->dims.nx : axis == 1 ? sim->dims.ny : sim->dims.nz;
+        if (index < 0 || index >= nNormal)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "index " + std::to_string(index) + " is outside the grid's "
+                                                    + std::to_string(nNormal) + " layers");
+        // ---- the pixel grid over the plane's in-plane axes ----
+        const int na = axis == 0 ? sim->dims.ny : sim->dims.nx;
+        const int nb = axis == 2 ? sim->dims.ny : sim->dims.nz;
+        if (block < 1 || block > 64 || block > na || block > nb)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "block must be 1 to 64 and at most each in-plane size");
+        const int n0 = na / block, n1 = nb / block;
+        const std::size_t n = static_cast<std::size_t>(n0) * static_cast<std::size_t>(n1);
+        if (out_count < n)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "out holds " + std::to_string(out_count) + " values, the slice needs "
+                                                    + std::to_string(n));
+        // ---- one staging buffer, grown on demand and kept for the next frame ----
+        if (sim->sliceCap < n) {
+            cudaFree(sim->dSlice); sim->dSlice = nullptr; sim->sliceCap = 0;
+            devAlloc(&sim->dSlice, n, "slice staging");
+            sim->sliceCap = n;
+        }
+        // ---- SI factors applied on the device (units.h) ----
+        lib::SliceScales scales;
+        const double c = static_cast<double>(sim->sc.dx) / static_cast<double>(sim->sc.dt);
+        scales.velocity = static_cast<float>(c);
+        scales.pressure = static_cast<float>(sim->cfg.air_density_kgm3 * c * c / 3.0);
+        scales.vorticity = static_cast<float>(1.0 / static_cast<double>(sim->sc.dt));
+        const DeviceVelocityField v = sim->solver->velocityField();
+        cudaCheck(lib::launchSliceBlocks(v.u, v.v, v.w, sim->solver->deviceRho(), sim->dFlags, sim->dims, quantity,
+                                         axis, index, block, n0, n1, scales, sim->dSlice, sim->stream),
+                  "slice");
+        cudaCheck(cudaMemcpyAsync(out, sim->dSlice, n * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, sim->stream),
+                  "slice readback");
+        cudaCheck(cudaStreamSynchronize(sim->stream), "slice");
+        if (out_dims) { out_dims[0] = n0; out_dims[1] = n1; }
     });
 }
 
