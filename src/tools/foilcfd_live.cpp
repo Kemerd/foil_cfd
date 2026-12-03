@@ -25,6 +25,8 @@
  *     --no-surface             leave out the per-triangle pressure
  *     --no-velocity            leave out the two in-plane velocity planes
  *                              (sent by default, for a viewer's tracers)
+ *     --shear                  also send each triangle's wall shear (off by
+ *                              default; a structural solver wants it)
  *     --quiet                  no progress lines on stderr
  *   foilcfd_live --version | --build-info
  *
@@ -453,6 +455,7 @@ struct Options {
     int maxPixels = 0;           ///< 0: the case's preview block, else 256.
     bool surface = true;
     bool velocity = true;        ///< Send the in-plane velocity planes (kFlagVelocity).
+    bool shear = false;          ///< Send each triangle's wall shear (kBodyShear).
     bool quiet = false;
 };
 
@@ -581,6 +584,11 @@ void doCommand(RunState& rs, Outbox& out, const std::string& line) {
         rs.slice.velocity = w[1] == "on";
         rs.stillDirty = true;
         ack();
+    } else if (verb == "shear" && w.size() == 2 && (w[1] == "on" || w[1] == "off")) {
+        // ---- shear on|off: each triangle's wall shear after its pressure ----
+        rs.slice.shear = w[1] == "on";
+        rs.stillDirty = true;
+        ack();
     } else if (verb == "fps" && w.size() == 2) {
         double f = 0.0;
         if (!parseNumber(w[1], f) || f < 1.0 || f > 60.0) return refuse("fps wants 1 to 60");
@@ -595,7 +603,8 @@ void doCommand(RunState& rs, Outbox& out, const std::string& line) {
         ack();
     } else {
         refuse("unknown command; the commands are pause, resume, rotor <i> rpm <x>, inflow <m/s>, "
-               "slice <x|y|z> <m>, quantity <speed|pressure|vorticity>, velocity <on|off>, fps <n>, pixels <n>, "
+               "slice <x|y|z> <m>, quantity <speed|pressure|vorticity>, velocity <on|off>, shear <on|off>, fps <n>, "
+               "pixels <n>, "
                "quit");
     }
 }
@@ -617,6 +626,7 @@ bool parseArgs(int argc, char** argv, Options& o, int& exitNow) {
         if (a == "--quiet") { o.quiet = true; continue; }
         if (a == "--no-surface") { o.surface = false; continue; }
         if (a == "--no-velocity") { o.velocity = false; continue; }
+        if (a == "--shear") { o.shear = true; continue; }
         if (a == "--connect") {
             if (!next(v)) return false;
             const std::size_t c = v.rfind(':');
@@ -706,6 +716,7 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
     rs.slice.quantity = opt.quantity >= 0 ? opt.quantity : pv.on ? pv.quantity : FOILCFD_SLICE_SPEED;
     rs.slice.maxPixels = opt.maxPixels > 0 ? opt.maxPixels : pv.on ? pv.maxPixels : 256;
     rs.slice.velocity = opt.velocity;
+    rs.slice.shear = opt.shear;
     const double pos = opt.hasPosition         ? opt.position
                        : pv.on && pv.hasPosition ? pv.positionM
                                                  : defaultPosition(sim, cs, rs.info, rs.slice.axis);
@@ -839,7 +850,7 @@ int main(int argc, char** argv) {
         std::fprintf(stderr,
                      "usage: foilcfd_live <case.json> [--connect 127.0.0.1:<port> --token <t>] [--fps n] "
                      "[--axis x|y|z] [--position m] [--quantity speed|pressure|vorticity] [--max-pixels n] "
-                     "[--no-surface] [--no-velocity] [--quiet]\n");
+                     "[--no-surface] [--no-velocity] [--shear] [--quiet]\n");
         return 2;
     }
 

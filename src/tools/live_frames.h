@@ -73,6 +73,12 @@ constexpr std::uint32_t kFlagVelocity = 8u;
 /// Body record flags.
 constexpr std::uint32_t kBodyRotor = 1u;    ///< Thrust, torque, power, omega and angle are filled.
 constexpr std::uint32_t kBodyPressure = 2u; ///< Per-triangle pressure follows the record.
+/// Per-triangle wall shear follows the pressure: 3 binary16 per triangle,
+/// the tangential part of the measured force over the area [Pa], world frame
+/// (docs/LIVE.md, "Wall shear"). Only with kBodyPressure, and only when the
+/// stream asked for it (Slice::shear), so a reader that predates it never
+/// meets it unasked.
+constexpr std::uint32_t kBodyShear = 4u;
 
 /// @brief Append the 16-byte envelope and @p payload to @p out.
 inline void appendMessage(std::string& out, std::uint16_t kind, const std::string& payload, std::uint32_t seq) {
@@ -102,6 +108,7 @@ struct Slice {
     int n0 = 0, n1 = 0;                 ///< Pixel grid (filled by the read).
     int maxPixels = 256;                ///< Longest side asked for.
     bool velocity = false;              ///< Also send the two in-plane velocity planes.
+    bool shear = false;                 ///< Also send each triangle's wall shear (kBodyShear).
 };
 
 /// @brief Name of a slice quantity ("speed", "pressure", "vorticity").
@@ -325,7 +332,8 @@ inline void buildFrame(foilcfd_sim* sim, const CaseSpec& cs, const foilcfd_info&
         put<double>(out, r.omega_rads);
         put<double>(out, r.angle_rad);
         put<std::uint32_t>(out, static_cast<std::uint32_t>(nt));
-        put<std::uint32_t>(out, (b.rotor ? kBodyRotor : 0u) | (nt > 0 ? kBodyPressure : 0u));
+        const bool shear = nt > 0 && slice.shear;
+        put<std::uint32_t>(out, (b.rotor ? kBodyRotor : 0u) | (nt > 0 ? kBodyPressure : 0u) | (shear ? kBodyShear : 0u));
         if (nt == 0) continue;
         // ---- per-triangle gauge pressure from the measured forces ----
         std::int64_t miss = 0;
@@ -339,6 +347,23 @@ inline void buildFrame(foilcfd_sim* sim, const CaseSpec& cs, const foilcfd_info&
             // force against the outward normal.
             const double p = na4[3] > 0.0f ? -fn / na4[3] : std::numeric_limits<double>::quiet_NaN();
             put<std::uint16_t>(out, foilcfd::cases::toHalf(static_cast<float>(p)));
+        }
+        pad8(out);
+        if (!shear) continue;
+        // ---- per-triangle wall shear (kBodyShear): the same force's
+        //      tangential part, F - (F . n) n, over the area. With the
+        //      pressure it gives the whole force back: F = A (tau - p n).
+        //      It is the modelled wall friction when the wall model is on,
+        //      plus what the staircase leaves tangential on a small facet
+        //      (SURFACE_LOADS.md, "What the forces are") ----
+        for (std::size_t t = 0; t < nt; ++t) {
+            const float* na4 = &surf->normalArea[4 * t];
+            const double* F = &surf->forces[3 * t];
+            const double fn = F[0] * na4[0] + F[1] * na4[1] + F[2] * na4[2];
+            for (int k = 0; k < 3; ++k) {
+                const double tau = na4[3] > 0.0f ? (F[k] - fn * na4[k]) / na4[3] : std::numeric_limits<double>::quiet_NaN();
+                put<std::uint16_t>(out, foilcfd::cases::toHalf(static_cast<float>(tau)));
+            }
         }
         pad8(out);
     }
@@ -398,6 +423,7 @@ inline std::string helloJson(const CaseSpec& cs, const foilcfd_info& info, const
     s.set("position_m", Value::number(slicePosition(slice, info, cs.cfg)));
     s.set("max_pixels", Value::number(slice.maxPixels));
     s.set("velocity", Value::boolean(slice.velocity));
+    s.set("shear", Value::boolean(slice.shear));
     h.set("slice", std::move(s));
     return foilcfd::json::dump(h, 0);
 }

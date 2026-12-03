@@ -35,6 +35,7 @@ foilcfd_live --version | --build-info
 | `--max-pixels <n>` | Longest side of the plane in pixels, 32 to 1024 (default: the `preview` block's, else 256). |
 | `--no-surface` | Leave out the per-triangle pressure. |
 | `--no-velocity` | Leave out the two in-plane velocity planes (sent by default). |
+| `--shear` | Also send each triangle's wall shear after its pressure (off by default; see "Wall shear"). |
 | `--quiet` | No progress lines on stderr. |
 
 The case is the one `foilcfd_run` reads, through the same parser
@@ -131,7 +132,7 @@ One JSON object (UTF-8):
 | `density_kgm3` | the air's density |
 | `inflow_max_ms` | the case's inflow speed |
 | `bodies` | one object per body, in case order: `name`, `model` (`"stl"`, `"disk"` or `"line"`), `triangles` (pressure values each frame carries, 0 for none), `rotor`; a rotor adds `omega_max_rads`, `rpm_max` (the speed the case built for: a command cannot pass it), `axis`, `point_m` (world frame) and `speed_settable` (false for a disk) |
-| `slice` | the first plane: `axis` (`"x"`, `"y"` or `"z"`), `quantity`, `position_m` (tunnel frame), `max_pixels`, `velocity` (whether frames carry velocity planes) |
+| `slice` | the first plane: `axis` (`"x"`, `"y"` or `"z"`), `quantity`, `position_m` (tunnel frame), `max_pixels`, `velocity` (whether frames carry velocity planes), `shear` (whether bodies carry wall shear) |
 
 ### Frame (kind 2)
 
@@ -190,13 +191,27 @@ Then:
    | 72 | f64 | rotor speed [rad/s] |
    | 80 | f64 | rotor angle [rad] |
    | 88 | u32 | triangles whose pressure follows |
-   | 92 | u32 | flags: 1 rotor (the rotor fields are filled), 2 pressure follows |
+   | 92 | u32 | flags: 1 rotor (the rotor fields are filled), 2 pressure follows, 4 wall shear follows the pressure |
 
    followed, when the triangle count is not 0, by that many binary16 gauge
    pressures [Pa] in `foilcfd_get_triangles` order (the STL's facets less the
    degenerate ones), padded to 8 bytes. The pressure is
    `p = -(F . n) / A` from the triangle's measured force F, unit outward
    normal n and area A: positive pushes into the wall.
+
+   With flag 4 (the stream asked for it: `--shear` or `shear on`), the
+   pressures are followed by the same triangles' **wall shear**: three
+   binary16 per triangle, x, y, z [Pa], world frame, padded to 8 bytes.
+   It is `tau = (F - (F . n) n) / A`, the tangential part of the same
+   measured force, so pressure and shear together give the force back:
+   `F = A (tau - p n)`. With the wall model on, F carries the modelled wall
+   friction (`foilcfd_get_surface_forces`), so the shear summed over a body
+   is the friction the wall model applies; on one small facet it also holds
+   what the staircase leaves tangential (docs/SURFACE_LOADS.md, "What the
+   forces are"), which averages out over a face. A triangle of zero area
+   reads NaN (`0x7E00`). A frame without flag 4 is laid out exactly as
+   before, so a reader that skips the shear block only when flag 4 is set
+   reads both.
 
 The loads are the last step call's, so they move from frame to frame; a
 viewer that wants a steady figure averages them.
@@ -228,6 +243,7 @@ One per line, words separated by spaces. Each is answered by an event.
 | `slice <x\|y\|z> <m>` | Move the plane: its normal and its tunnel-frame coordinate (clamped into the grid). |
 | `quantity <speed\|pressure\|vorticity>` | The plane's scalar. |
 | `velocity <on\|off>` | Send the velocity planes or not. |
+| `shear <on\|off>` | Send each triangle's wall shear after its pressure or not (flag 4 on the body records). |
 | `fps <n>` | Frames per second to aim at, 1 to 60. |
 | `pixels <n>` | Longest side of the plane, 32 to 1024. |
 | `quit` | Stop: exit 0. |

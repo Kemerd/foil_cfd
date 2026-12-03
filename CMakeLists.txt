@@ -261,10 +261,16 @@ if(FOILCFD_BUILD_LIBRARY)
     target_include_directories(test_run PRIVATE src/tools)
     add_dependencies(test_run foilcfd_run)
 
+    # The live frame's wall shear (tests/test_live_shear.cpp, docs/LIVE.md):
+    # a flat plate's frame shear against foilcfd_get_surface_forces.
+    add_executable(test_live_shear tests/test_live_shear.cpp)
+    target_include_directories(test_live_shear PRIVATE src/tools)
+    target_link_libraries(test_live_shear PRIVATE foilcfd_lib)
+
     # One output folder for all of them, per configuration, so the runner and
     # the test find the library beside them on Windows (no PATH games) and
     # through $ORIGIN on Linux. The app's own output location is untouched.
-    foreach(t foilcfd_lib foilcfd_run foilcfd_live test_capi test_rotor_models test_bitident test_run)
+    foreach(t foilcfd_lib foilcfd_run foilcfd_live test_capi test_rotor_models test_bitident test_run test_live_shear)
         set_target_properties(${t} PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
@@ -304,4 +310,6 @@ if(FOILCFD_BUILD_LIBRARY)
     set_tests_properties(test_rotor_models PROPERTIES LABELS "gpu" TIMEOUT 1800)
     add_test(NAME test_run COMMAND test_run $<TARGET_FILE:foilcfd_run> ${CMAKE_BINARY_DIR}/test_run_work)
     set_tests_properties(test_run PROPERTIES LABELS "gpu" TIMEOUT 900)
+    add_test(NAME test_live_shear COMMAND test_live_shear ${CMAKE_BINARY_DIR}/test_live_shear_work)
+    set_tests_properties(test_live_shear PROPERTIES LABELS "gpu" TIMEOUT 600)
 endif()
