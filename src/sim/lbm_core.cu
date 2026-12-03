@@ -733,30 +733,32 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
         tauEff = 0.5f * (tau0 + sqrtf(tau0 * tau0 + smagPrefactor * qbar * invRho));
     }
 
-    // ---- wall-consistent eddy viscosity on modelled wall cells ------------
-    // Smagorinsky's (Cs dx)^2 |S| does not vanish at a wall: in the first
-    // fluid layer |S| is the full wall shear, so near the tau clamp the
-    // eddy term outweighs the molecular viscosity by an order of magnitude
-    // and the bounce-back links exchange that inflated stress as skin
-    // friction (a laminar floor in real air at 1 mm cells read ten times
-    // Blasius). On a cell the wall model lists, the model's own mixing-
-    // length viscosity (kappa u_tau y D^2, van Driest damped, written by the
-    // wall-model update into slip.nut) replaces it, so the resolved stress
-    // in the first layer and the modelled wall stress describe one boundary
-    // layer. Only cells with a solid link read the field (uwLoaded), the
-    // same surface-only traffic the slip decode already pays.
-    if constexpr (WM) {
-        if (uwLoaded && slip.nut != nullptr) {
-            const std::uint16_t bits = slip.nut[cell];
-            if (bits != 0u) {
-                // fmaxf scrubs a NaN to 0; the upper bound (tau + 3) keeps a
-                // corrupt entry from freezing the cell's relaxation.
-                const float nutWall =
-                    fminf(fmaxf(__half2float(__ushort_as_half(bits)), 0.0f), 1.0f);
-                tauEff = tau0 + 3.0f * nutWall;
-            }
-        }
-    }
+    // ---- wall cells keep Smagorinsky, wall model or not --------------------
+    // The first fluid layer relaxes with the same strain-adaptive tau_eff as
+    // the bulk. A wall-law eddy viscosity in its place (the equilibrium
+    // van Driest mixing length kappa u_tau y (1 - e^(-y+/26))^2, van Driest
+    // 1956, as the LBM wall-modelled LES of Malaspinas & Sagaut 2014 sets
+    // it in the first off-wall node) was tried and diverged on every
+    // real-air case at the tau floor. The reason, per cell of size Delta:
+    //   Smagorinsky  nu_t = (Cs Delta)^2 |S|   ->  |S| Delta^2 / nu_t = 1/Cs^2
+    // a grid Reynolds number of about 33 whatever the local strain, which
+    // is what keeps tau+ = 0.5005 (nu = 1.7e-4, a grid Reynolds number in
+    // the hundreds on its own) stable. The wall-law value depends on u_tau
+    // alone, so |S| Delta^2 / nu_t is unbounded wherever the resolved strain
+    // leaves the log-law strain u_tau / (kappa y): at stagnation and
+    // separation (u_tau = 0, nu_t = 0), where a jet or a slipstream lands
+    // on a wall, and for the 16 steps and the EMA lag before u_tau follows a
+    // flow that just arrived. Even the strain-adaptive form, (Cs Delta D)^2
+    // |S| with the van Driest D, drops the dissipation fivefold or more on
+    // a laminar real-air floor and ran away there. The wall model needs no
+    // eddy viscosity in this layer anyway: iMEM imposes the modelled wall
+    // stress through the slip velocity on the bounce-back links, "without
+    // eddy-viscosity reconstruction" (Asmuth et al. 2021), whatever the
+    // layer's own viscosity.
+    // The excess it was meant to cure, a real-air floor at rest reading ten
+    // times Blasius, was the inflow bouncing off the floor's upstream face at
+    // the inlet column; the friction itself, the drag a longer floor adds,
+    // sits between laminar and turbulent flat-plate theory (test_capi).
 
     // TRT relaxation rates: the even (viscous) rate carries the eddy
     // viscosity; the odd rate follows from the magic parameter

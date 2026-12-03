@@ -81,8 +81,7 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
                                       std::uint16_t* __restrict__ uwz,
                                       WallModelParams p,
                                       WallModelDeviceStats* __restrict__ stats,
-                                      WallSlipView base,
-                                      std::uint16_t* __restrict__ nut) {
+                                      WallSlipView base) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= list.count) return;
 
@@ -135,9 +134,6 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     // as plain no-slip bounce-back until the flow re-attaches over it.
     if (ut < p.utCutoff) {
         list.uTau[i] = 0.0f;
-        // Listed, with no modelled layer: the smallest positive half keeps
-        // the cell off Smagorinsky (zero bits would mean "unlisted").
-        if (nut) nut[cell] = 0x0001u;
         // Plain (moving-wall) bounce-back: the wall's own velocity, no slip.
         uwx[cell] = __half_as_ushort(__float2half_rn(vbx));
         uwy[cell] = __half_as_ushort(__float2half_rn(vby));
@@ -227,22 +223,6 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     uwy[cell] = __half_as_ushort(__float2half_rn(vby + uwClamped * ity));
     uwz[cell] = __half_as_ushort(__float2half_rn(vbz + uwClamped * itz));
 
-    // ---- wall-cell eddy viscosity (WallSlipView::nut) ---------------------
-    // The mixing-length viscosity of the modelled layer at the cell centre,
-    // van Driest damped: kappa u_tau y_c (1 - e^(-y_c+/A+))^2. In the log
-    // layer it is the equilibrium kappa u_tau y; toward the sublayer it
-    // decays as y+^3, so a cell sitting in a thin layer carries close to the
-    // molecular viscosity alone instead of Smagorinsky's wall-blind value.
-    if (nut) {
-        const float yc  = kWallModelCellCentreY;
-        const float ycp = yc * utau / nuLaw;
-        const float damp = 1.0f - __expf(-ycp / kWallModelVanDriestA);
-        const float nuT = kWallModelKappa * utau * yc * damp * damp;
-        const std::uint16_t bits =
-            __half_as_ushort(__float2half_rn(fminf(fmaxf(nuT, 0.0f), 1.0f)));
-        nut[cell] = (bits == 0u) ? std::uint16_t{0x0001u} : bits;
-    }
-
     // ---- UI diagnostics ----------------------------------------------------
     const float yplus = list.sampleDist[i] * utau / nuLaw;
     atomicAdd(&stats->sumYplus, yplus);
@@ -260,18 +240,13 @@ cudaError_t launchWallModelUpdate(WallCellListView list,
                                   const WallModelParams& params,
                                   WallModelDeviceStats* d_stats,
                                   cudaStream_t stream,
-                                  WallSlipView base,
-                                  std::uint16_t* nut) {
+                                  WallSlipView base) {
     if (list.count <= 0 || !list.cellIdx || !list.uTau || !lattice.f
         || !uwx || !uwy || !uwz || !d_stats)
         return cudaErrorInvalidValue;
     // The base must not alias the output: listed cells are rewritten as
     // base + slip, which would compound across updates on shared storage.
     if (base.active() && (base.uwx == uwx || base.uwy == uwy || base.uwz == uwz))
-        return cudaErrorInvalidValue;
-    // The eddy-viscosity field is its own array: sharing a slip component
-    // would overwrite a velocity with a viscosity.
-    if (nut && (nut == uwx || nut == uwy || nut == uwz))
         return cudaErrorInvalidValue;
 
     // Stats are per-update; the wrapper owns the zeroing.
@@ -286,7 +261,7 @@ cudaError_t launchWallModelUpdate(WallCellListView list,
         static_cast<unsigned int>((list.count + kBlock - 1) / kBlock);
     wallModelUpdateKernel<<<blocks, kBlock, 0, stream>>>(
         list, lattice.f, lattice.dims.paddedCellCount(), nxny,
-        uwx, uwy, uwz, params, d_stats, base, nut);
+        uwx, uwy, uwz, params, d_stats, base);
     return cudaGetLastError();
 }
 

@@ -362,9 +362,6 @@ struct foilcfd_sim {
     // ---- wall model (FOILCFD_WALLS_MODELLED) ----
     bool wallModel = false;              ///< Config asked for it.
     std::uint16_t* dUt[3] = {nullptr, nullptr, nullptr}; ///< Wall + slip, what the step reads.
-    /// Wall-cell eddy viscosity (half bits, WallSlipView::nut): the model's
-    /// mixing-length value on listed cells, zero elsewhere (Smagorinsky).
-    std::uint16_t* dNut = nullptr;
     WallList wm;                         ///< The modelled wall cells.
     float latticeRef = 0.0f;             ///< Lattice speed of U_ref (cutoff scale).
     std::int64_t sinceWallModel = kWallModelEvery; ///< Steps since the last update (due at once).
@@ -419,7 +416,6 @@ struct foilcfd_sim {
         }
         for (auto& p : dUw) { cudaFree(p); p = nullptr; }
         for (auto& p : dUt) { cudaFree(p); p = nullptr; }
-        cudaFree(dNut); dNut = nullptr;
         wm.free();
         cudaFree(dMotion); dMotion = nullptr;
         cudaFree(dRefs); dRefs = nullptr;
@@ -953,8 +949,7 @@ void wallUpdate(foilcfd_sim* sim) {
     const WallSlipView base = sim->moving ? WallSlipView{sim->dUw[0], sim->dUw[1], sim->dUw[2]}
                                           : WallSlipView{};
     cudaCheck(launchWallModelUpdate(sim->wm.view(), sim->solver->latticeView(), sim->dUt[0],
-                                    sim->dUt[1], sim->dUt[2], p, sim->wm.dStats, sim->stream, base,
-                                    sim->dNut),
+                                    sim->dUt[1], sim->dUt[2], p, sim->wm.dStats, sim->stream, base),
               "wall model update");
 }
 
@@ -1702,14 +1697,9 @@ void build(foilcfd_sim* sim) {
             devAlloc(&p, ncz, "wall slip field");
             cudaCheck(cudaMemsetAsync(p, 0, ncz * sizeof(std::uint16_t), sim->stream), "wall slip clear");
         }
-        // The wall-cell eddy viscosity starts unlisted everywhere (zero
-        // bits: Smagorinsky); each update writes the listed cells.
-        devAlloc(&sim->dNut, ncz, "wall eddy viscosity field");
-        cudaCheck(cudaMemsetAsync(sim->dNut, 0, ncz * sizeof(std::uint16_t), sim->stream),
-                  "wall eddy viscosity clear");
         wallBuild(sim, initFlags);
         sim->solver->setPrescribedWallVelocity(
-            WallSlipView{sim->dUt[0], sim->dUt[1], sim->dUt[2], sim->dNut});
+            WallSlipView{sim->dUt[0], sim->dUt[1], sim->dUt[2]});
     } else if (sim->moving) {
         // Plain bounce-back (the faster kernel) unless something actually moves.
         sim->solver->setPrescribedWallVelocity(WallSlipView{sim->dUw[0], sim->dUw[1], sim->dUw[2]});
@@ -2307,14 +2297,6 @@ FOILCFD_API foilcfd_status foilcfd_step(foilcfd_sim* sim, std::int64_t steps) {
                                                       * sizeof(std::uint16_t),
                                                   cudaMemcpyDeviceToDevice, sim->stream),
                                   "wall slip reset");
-                    // Cells that left the list go back to Smagorinsky; the
-                    // update below re-marks the listed ones.
-                    if (sim->dNut)
-                        cudaCheck(cudaMemsetAsync(sim->dNut, 0,
-                                                  static_cast<std::size_t>(sim->dims.cellCount())
-                                                      * sizeof(std::uint16_t),
-                                                  sim->stream),
-                                  "wall eddy viscosity reset");
                     sim->sinceWallModel = kWallModelEvery;
                 }
                 sim->slipFactor = f;
