@@ -181,6 +181,13 @@ struct Body {
     std::int64_t revoxCount = 0;
     std::int64_t solidCells = 0;
     int          oddRows = 0;
+    // ---- thin-wall surface pass (voxelizer_stl.cuh) ----
+    // Triangles that bound material thinner than kThinWallCells: their
+    // crossed cells are made solid on top of the inside test, at every
+    // voxelization (a rigid property: measured once, at angle 0).
+    std::uint32_t* dThinIds = nullptr; ///< Thin triangle indices (device).
+    std::uint32_t  thinCount = 0;      ///< Entries in dThinIds; 0 = inside rule only.
+    std::int64_t   surfaceCells = 0;   ///< Cells the last surface pass added.
     double       omegaBuild = 0.0;   ///< |omega| at the build: the cap of set_rotor_speed.
 
     // ---- surface loads (built on the first foilcfd_get_surface_forces) ----
@@ -387,6 +394,8 @@ struct foilcfd_sim {
             cudaFree(b.dTris); b.dTris = nullptr;
             cudaFree(b.dWork); b.dWork = nullptr;
             cudaFree(b.dSub);  b.dSub = nullptr;
+            cudaFree(b.dThinIds); b.dThinIds = nullptr;
+            b.thinCount = 0;
             cudaFree(b.dGridStart); b.dGridStart = nullptr;
             cudaFree(b.dGridIds);   b.dGridIds = nullptr;
             cudaFree(b.dTriForce);  b.dTriForce = nullptr;
@@ -570,7 +579,8 @@ lib::CellBox clampBox(const foilcfd_sim* sim, const V3& lo, const V3& hi) {
 }
 
 /// @brief Voxelize one body at its current angle into its sub-box and stamp
-/// it into (flags, owner) with owner byte index+1.
+/// it into (flags, owner) with owner byte index+1. Cells: the inside test
+/// (ray parity), plus the cells its thin triangles cross (surface pass).
 void voxelizeBody(foilcfd_sim* sim, std::size_t index, std::uint8_t* flags,
                   std::uint8_t* owner) {
     Body& b = sim->bodies[index];
@@ -597,6 +607,20 @@ void voxelizeBody(foilcfd_sim* sim, std::size_t index, std::uint8_t* flags,
                                             + " failed: " + vr.error);
     b.solidCells = vr.solidCells;
     b.oddRows = vr.oddParityRows;
+    // Thin-wall surface pass: only a body with thin triangles runs it, so a
+    // body without any keeps exactly the parity pass's cells (bit identity).
+    b.surfaceCells = 0;
+    if (b.thinCount > 0) {
+        if (!b.dThinIds)
+            raise(FOILCFD_ERR_INTERNAL, "body " + std::to_string(index) + " lost its thin-triangle list");
+        const StlVoxelizeResult sr = voxelizeSurfaceOnDevice(
+            DeviceTriangleBuffer{b.dWork, b.triCount}, b.dThinIds, b.thinCount, subDims, b.dSub,
+            sim->stream);
+        if (!sr.ok) raise(FOILCFD_ERR_CUDA, "surface pass of body " + std::to_string(index)
+                                                + " failed: " + sr.error);
+        b.surfaceCells = sr.solidCells;
+        b.solidCells += sr.solidCells;
+    }
     cudaCheck(lib::launchStampOwner(b.dSub, b.box, flags, owner, sim->dims,
                                     static_cast<std::uint8_t>(index + 1), sim->stream),
               "body stamp");
@@ -637,6 +661,49 @@ void devAlloc(T** p, std::size_t count, const char* what) {
         raise(FOILCFD_ERR_OUT_OF_MEMORY,
               std::string(what) + ": " + std::to_string(count * sizeof(T) / (1024 * 1024))
                   + " MB: " + cudaGetErrorString(err));
+}
+
+/// @brief Measure which triangles of body @p index bound material thinner
+/// than a cell (voxelizer_stl.cuh, "Thin-wall surface pass") and keep their
+/// indices on the device for every voxelization of the body.
+///
+/// The inward side comes from the winding, checked against the mesh's
+/// signed volume (divergence theorem, sum of v0 . (v1 x v2) / 6): positive
+/// means the winding normals point out, negative that the whole mesh is
+/// wound the other way. The lattice map (a rotation and a positive scale)
+/// keeps that sign, so it is taken from the lattice-frame triangles.
+/// Called once at the build, after b.dTris holds the body at angle 0.
+void findThinWalls(foilcfd_sim* sim, std::size_t index) {
+    Body& b = sim->bodies[index];
+    b.thinCount = 0;
+    if (b.triCount == 0 || !b.dTris || b.latTris.size() != static_cast<std::size_t>(b.triCount) * 9)
+        raise(FOILCFD_ERR_INTERNAL, "body " + std::to_string(index) + " has no uploaded triangles");
+    // Signed volume [cells^3], in double so a large mesh does not cancel out.
+    double vol6 = 0.0;
+    const std::vector<float>& t = b.latTris;
+    for (std::size_t i = 0; i + 8 < t.size(); i += 9) {
+        const double ax = t[i], ay = t[i + 1], az = t[i + 2];
+        const double bx = t[i + 3], by = t[i + 4], bz = t[i + 5];
+        const double cx = t[i + 6], cy = t[i + 7], cz = t[i + 8];
+        vol6 += ax * (by * cz - bz * cy) - ay * (bx * cz - bz * cx) + az * (bx * cy - by * cx);
+    }
+    const float orientation = vol6 < 0.0 ? -1.0f : 1.0f;
+    // Scratch list at full capacity; kept only when something is thin.
+    std::uint32_t* ids = nullptr;
+    devAlloc(&ids, b.triCount, "thin-triangle list");
+    std::uint32_t count = 0;
+    std::string err;
+    if (!findThinTriangles(DeviceTriangleBuffer{b.dTris, b.triCount}, orientation, kThinWallCells,
+                           ids, &count, sim->stream, &err)) {
+        cudaFree(ids);
+        raise(FOILCFD_ERR_CUDA, "thickness probe of body " + std::to_string(index) + " failed: " + err);
+    }
+    if (count == 0) {
+        cudaFree(ids); // thick everywhere: the inside rule alone, as before
+        return;
+    }
+    b.dThinIds = ids;
+    b.thinCount = count;
 }
 
 // ===========================================================================
@@ -1528,13 +1595,15 @@ void build(foilcfd_sim* sim) {
         cudaCheck(cudaMemcpyAsync(b.dTris, lat.data(), lat.size() * sizeof(float),
                                   cudaMemcpyHostToDevice, sim->stream),
                   "triangle upload");
+        findThinWalls(sim, bi);
         // Static bodies go into the base field once; rotors wait for step 5.
         if (!b.rotor) {
             voxelizeBody(sim, bi, sim->dBaseFlags, sim->dBaseOwner);
             if (b.solidCells == 0)
                 raise(FOILCFD_ERR_GEOMETRY,
                       "body " + std::to_string(bi) + " (" + b.name + ") voxelized to no cells: "
-                          "it is thinner than a cell, outside the domain, or not closed");
+                          "it lies outside the domain or is not closed (a closed part thinner "
+                          "than a cell gets the cells its surface crosses)");
         }
     }
 
@@ -1550,7 +1619,8 @@ void build(foilcfd_sim* sim) {
         voxelizeBody(sim, bi, sim->dFlags, sim->dOwner);
         if (b.solidCells == 0)
             raise(FOILCFD_ERR_GEOMETRY, "rotor body " + std::to_string(bi) + " (" + b.name
-                                            + ") voxelized to no cells");
+                                            + ") voxelized to no cells: it lies outside the "
+                                              "domain or is not closed");
         // Re-voxelization period: the tip may travel half a cell between
         // updates, unless the caller asked for its own period.
         const double tip = std::fabs(b.omegaLat) * b.tipRadiusM / dx;
@@ -2365,6 +2435,10 @@ FOILCFD_API foilcfd_status foilcfd_get_body_info(foilcfd_sim* sim, std::int32_t 
         out->box[0] = b.box.x0; out->box[1] = b.box.y0; out->box[2] = b.box.z0;
         out->box[3] = b.box.x1; out->box[4] = b.box.y1; out->box[5] = b.box.z1;
         out->tip_radius_m = b.tipRadiusM;
+        // ABI 3: which voxel rule built the body (foilcfd.h, "Geometry").
+        out->surface_cells = b.surfaceCells;
+        out->thin_triangles = static_cast<std::int32_t>(b.thinCount);
+        out->voxel_rule = b.thinCount > 0 ? FOILCFD_VOXEL_INSIDE_SURFACE : FOILCFD_VOXEL_INSIDE;
     });
 }
 

@@ -3,7 +3,7 @@
  * FoilCFD - PolyForm Noncommercial 1.0.0 - see LICENSE
  *
  * Written in C on purpose: it proves the header is valid C and the ABI is
- * reachable without C++. Four checks, all on a real GPU:
+ * reachable without C++. The checks, all on a real GPU:
  *
  *   1. ABI and errors: version match; a refused config yields a status and a
  *      non-empty sentence, and NULL handles are refused, not dereferenced.
@@ -28,6 +28,11 @@
  *      front face is pushed downstream, triangles come back placed.
  *   8. Motion: inflow and ground speeds changed after the build follow
  *      through, and speeds past what the build allows are refused.
+ *   9. Thin walls (foilcfd.h, "Geometry"): a closed cup with 0.2-cell walls
+ *      becomes a closed ring of cells, a 0.2-cell plate has no holes (and
+ *      the same plate wound backwards gets the same cells), a thin paddle
+ *      keeps its wall as a rotor, and a thick sphere keeps exactly the
+ *      cells of the inside test (voxel_rule "inside").
  *
  * The geometry is generated here as binary STL in memory (exercising
  * foilcfd_add_stl_memory); no files are needed. Exit code 0 = pass.
@@ -649,6 +654,323 @@ done:
     stl_free(&stl);
 }
 
+/* ------------------------------------------------------------------------ */
+/* 9. Thin walls: the voxel rule (foilcfd.h, "Geometry")                     */
+/*                                                                           */
+/* Geometry is written in cells: dx = 0.25 m and the transform scale 0.25,  */
+/* both powers of two, so the lattice coordinates the voxelizer sees are     */
+/* exactly the floats written here and a host-side count can match the       */
+/* library's bit for bit.                                                    */
+/* ------------------------------------------------------------------------ */
+
+/* Append triangle (a, b, c) wound so its normal points along @p out. */
+static void stl_tri_out(Stl* s, const double* a, const double* b, const double* c,
+                        const double* out) {
+    const double e1[3] = {b[0] - a[0], b[1] - a[1], b[2] - a[2]};
+    const double e2[3] = {c[0] - a[0], c[1] - a[1], c[2] - a[2]};
+    const double n[3] = {e1[1] * e2[2] - e1[2] * e2[1], e1[2] * e2[0] - e1[0] * e2[2],
+                         e1[0] * e2[1] - e1[1] * e2[0]};
+    const float fa[3] = {(float)a[0], (float)a[1], (float)a[2]};
+    const float fb[3] = {(float)b[0], (float)b[1], (float)b[2]};
+    const float fc[3] = {(float)c[0], (float)c[1], (float)c[2]};
+    if (n[0] * out[0] + n[1] * out[1] + n[2] * out[2] >= 0.0) stl_tri(s, fa, fb, fc);
+    else stl_tri(s, fa, fc, fb);
+}
+
+/* Quad (a, b, c, d in order around it) as two triangles facing @p out. */
+static void stl_quad_out(Stl* s, const double* a, const double* b, const double* c,
+                         const double* d, const double* out) {
+    stl_tri_out(s, a, b, c, out);
+    stl_tri_out(s, a, c, d, out);
+}
+
+/* Closed cup about a +y axis through (cx, cz): outer radius r, wall and floor
+   thickness t, floor underside at y0, rim at y0 + h, n segments (8n facets).
+   The material is the wall and the floor; the cavity opens upward. */
+static void stl_cup(Stl* s, double cx, double y0, double cz, double r, double t, double h, int n) {
+    const double ri = r - t, y1 = y0 + h, yf = y0 + t;
+    const double down[3] = {0, -1, 0}, up[3] = {0, 1, 0};
+    int i;
+    for (i = 0; i < n; ++i) {
+        const double a0 = 2.0 * 3.14159265358979323846 * i / n;
+        const double a1 = 2.0 * 3.14159265358979323846 * (i + 1) / n;
+        const double am = 0.5 * (a0 + a1);
+        const double outR[3] = {cos(am), 0, sin(am)}, inR[3] = {-cos(am), 0, -sin(am)};
+        const double o0b[3] = {cx + r * cos(a0), y0, cz + r * sin(a0)};
+        const double o1b[3] = {cx + r * cos(a1), y0, cz + r * sin(a1)};
+        const double o0t[3] = {cx + r * cos(a0), y1, cz + r * sin(a0)};
+        const double o1t[3] = {cx + r * cos(a1), y1, cz + r * sin(a1)};
+        const double i0f[3] = {cx + ri * cos(a0), yf, cz + ri * sin(a0)};
+        const double i1f[3] = {cx + ri * cos(a1), yf, cz + ri * sin(a1)};
+        const double i0t[3] = {cx + ri * cos(a0), y1, cz + ri * sin(a0)};
+        const double i1t[3] = {cx + ri * cos(a1), y1, cz + ri * sin(a1)};
+        const double cb[3] = {cx, y0, cz}, cf[3] = {cx, yf, cz};
+        stl_quad_out(s, o0b, o1b, o1t, o0t, outR); /* outer side */
+        stl_tri_out(s, cb, o0b, o1b, down);         /* underside */
+        stl_quad_out(s, i0f, i1f, i1t, i0t, inR);   /* inner side, facing the cavity */
+        stl_tri_out(s, cf, i0f, i1f, up);           /* cavity floor */
+        stl_quad_out(s, o0t, o1t, i1t, i0t, up);    /* rim */
+    }
+}
+
+/* UV sphere (convex): centre c, radius r, nLon x nLat segments. */
+static void stl_sphere(Stl* s, const double c[3], double r, int nLon, int nLat) {
+    const double pi = 3.14159265358979323846;
+    int i, j;
+    for (j = 0; j < nLat; ++j) {
+        const double t0 = pi * j / nLat, t1 = pi * (j + 1) / nLat;
+        for (i = 0; i < nLon; ++i) {
+            const double p0 = 2.0 * pi * i / nLon, p1 = 2.0 * pi * (i + 1) / nLon;
+            const double tm = 0.5 * (t0 + t1), pm = 0.5 * (p0 + p1);
+            const double out[3] = {sin(tm) * cos(pm), cos(tm), sin(tm) * sin(pm)};
+            double v[4][3];
+            const double tt[4] = {t0, t0, t1, t1}, pp[4] = {p0, p1, p1, p0};
+            int k;
+            for (k = 0; k < 4; ++k) {
+                v[k][0] = c[0] + r * sin(tt[k]) * cos(pp[k]);
+                v[k][1] = c[1] + r * cos(tt[k]);
+                v[k][2] = c[2] + r * sin(tt[k]) * sin(pp[k]);
+            }
+            /* The pole rows collapse one edge: one triangle there. */
+            if (j == 0) stl_tri_out(s, v[0], v[2], v[3], out);
+            else if (j == nLat - 1) stl_tri_out(s, v[0], v[1], v[2], out);
+            else stl_quad_out(s, v[0], v[1], v[2], v[3], out);
+        }
+    }
+}
+
+/* Cells whose jittered sample point (the parity voxelizer's: centre plus
+   2^-12 in y and 2^-13 in z) lies strictly inside the convex mesh @p s, in
+   an nx x ny x nz grid of unit cells. Face planes from the stored floats. */
+static long long convex_inside_count(const Stl* s, int nx, int ny, int nz) {
+    long long count = 0;
+    int x, y, z;
+    uint32_t t;
+    for (z = 0; z < nz; ++z)
+        for (y = 0; y < ny; ++y)
+            for (x = 0; x < nx; ++x) {
+                const double p[3] = {x + 0.5, y + 0.5 + 1.0 / 4096.0, z + 0.5 + 1.0 / 8192.0};
+                int inside = 1;
+                for (t = 0; t < s->tris && inside; ++t) {
+                    float rec[12];
+                    double e1[3], e2[3], n[3];
+                    int k;
+                    memcpy(rec, s->data + 84 + 50u * (size_t)t, sizeof rec);
+                    for (k = 0; k < 3; ++k) {
+                        e1[k] = (double)rec[6 + k] - rec[3 + k];
+                        e2[k] = (double)rec[9 + k] - rec[3 + k];
+                    }
+                    n[0] = e1[1] * e2[2] - e1[2] * e2[1];
+                    n[1] = e1[2] * e2[0] - e1[0] * e2[2];
+                    n[2] = e1[0] * e2[1] - e1[1] * e2[0];
+                    if (n[0] * (p[0] - rec[3]) + n[1] * (p[1] - rec[4]) + n[2] * (p[2] - rec[5]) >= 0.0)
+                        inside = 0;
+                }
+                count += inside;
+            }
+    return count;
+}
+
+/* Build a still-air sim (dx 0.25 m) holding @p s placed in cells; 0 on failure. */
+static foilcfd_sim* thin_sim(int nx, int ny, int nz) {
+    foilcfd_config cfg;
+    foilcfd_sim* sim = NULL;
+    foilcfd_config_defaults(&cfg);
+    cfg.nx = nx; cfg.ny = ny; cfg.nz = nz;
+    cfg.cell_size_m = 0.25;
+    cfg.inflow_ms[0] = 1.0;
+    if (foilcfd_create(&cfg, &sim) != FOILCFD_OK) {
+        printf("  [FAIL] create: %s\n", foilcfd_last_error(NULL));
+        ++g_failures;
+        return NULL;
+    }
+    return sim;
+}
+
+static void test_thin_walls(void) {
+    enum { NX = 48, NY = 32, NZ = 40 };
+    const size_t cells = (size_t)NX * NY * NZ;
+    float* solid = (float*)malloc(sizeof(float) * cells);
+    foilcfd_sim* sim = NULL;
+    foilcfd_transform tr;
+    foilcfd_body_info bi;
+    Stl stl;
+    int32_t body = -1, body2 = -1;
+    printf("Thin walls (voxel rule)\n");
+    memset(&stl, 0, sizeof stl);
+    memset(&tr, 0, sizeof tr);
+    tr.scale = 0.25;
+    tr.rotation_axis[1] = 1.0;
+    if (!solid) { expect(0, "field buffer"); return; }
+
+    /* ---- a: closed cup, wall and floor 0.2 cells ------------------------ */
+    {
+        const double cx = 24.37, y0 = 8.21, cz = 20.43, r = 6.0, t = 0.2, h = 8.0;
+        int k, ringOk = 1, outsideOk = 1;
+        long long ringCells = 0;
+        stl_init(&stl, 8 * 48);
+        stl_cup(&stl, cx, y0, cz, r, t, h, 48);
+        sim = thin_sim(NX, NY, NZ);
+        if (!sim) goto done;
+        CALL(sim, foilcfd_add_stl_memory(sim, stl.data, stl.size, &tr, &body));
+        CALL(sim, foilcfd_step(sim, 0)); /* build only: the cup used to be refused here */
+        CALL(sim, foilcfd_get_body_info(sim, body, &bi));
+        CALL(sim, foilcfd_read_field(sim, FOILCFD_FIELD_SOLID, NULL, solid, cells));
+        printf("    cup: %lld cells, %d thin of %lld triangles, %lld from the surface pass\n",
+               (long long)bi.solid_cells, bi.thin_triangles, (long long)bi.triangles,
+               (long long)bi.surface_cells);
+        expect(bi.voxel_rule == FOILCFD_VOXEL_INSIDE_SURFACE && bi.thin_triangles > 0
+                   && bi.surface_cells > 0 && bi.solid_cells >= bi.surface_cells,
+               "a 0.2-cell cup is built inside+surface");
+        /* Mid-height slice: the cell under every point of the wall (radius
+           r - t/2) is solid, so the ring is closed all the way round; the
+           cavity and the air two cells outside stay fluid. */
+        {
+            const int yMid = (int)floor(y0 + 0.5 * h);
+            for (k = 0; k < 720; ++k) {
+                const double a = 2.0 * 3.14159265358979323846 * k / 720.0;
+                const int x = (int)floor(cx + (r - 0.5 * t) * cos(a));
+                const int z = (int)floor(cz + (r - 0.5 * t) * sin(a));
+                const int xo = (int)floor(cx + (r + 1.8) * cos(a));
+                const int zo = (int)floor(cz + (r + 1.8) * sin(a));
+                if (solid[(size_t)x + NX * ((size_t)yMid + (size_t)NY * z)] == 0.0f) ringOk = 0;
+                if (solid[(size_t)xo + NX * ((size_t)yMid + (size_t)NY * zo)] != 0.0f) outsideOk = 0;
+            }
+            for (k = 0; k < NX * NZ; ++k)
+                if (solid[(size_t)(k % NX) + NX * ((size_t)yMid + (size_t)NY * (k / NX))] != 0.0f) ++ringCells;
+            expect(ringOk, "the cup's wall is a closed ring of cells at mid-height");
+            expect(outsideOk, "air 1.8 cells outside the wall stays fluid");
+            expect(solid[(size_t)floor(cx) + NX * ((size_t)yMid + (size_t)NY * (size_t)floor(cz))] == 0.0f,
+                   "the cup's cavity stays fluid");
+            expect(solid[(size_t)floor(cx) + NX * ((size_t)floor(y0 + 0.1) + (size_t)NY * (size_t)floor(cz))]
+                       != 0.0f,
+                   "the cup's 0.2-cell floor is solid");
+            printf("    (%lld solid cells in the mid-height slice; the ring's circumference is %.0f cells)\n",
+                   ringCells, 2.0 * 3.14159265358979323846 * r);
+        }
+        foilcfd_destroy(sim); sim = NULL;
+        stl_free(&stl);
+    }
+
+    /* ---- b: flat plate 12 x 0.2 x 10 cells, and its mirror-wound twin ---- */
+    {
+        const double c1[3] = {14.4, 16.37, 20.2}, c2[3] = {34.4, 16.37, 20.2}; /* 20 cells apart */
+        const double h[3] = {6.0, 0.1, 5.0};
+        const double e[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        Stl twin;
+        int x, y, z, columnsOk = 1, thickOk = 1;
+        long long cells1 = -1;
+        stl_init(&stl, 12);
+        stl_box(&stl, c1, e, h);
+        /* The twin: the same plate shifted by whole cells, every triangle
+           wound backwards (a mesh with a negative signed volume). */
+        stl_init(&twin, 12);
+        {
+            uint32_t t;
+            stl_box(&twin, c2, e, h);
+            for (t = 0; t < twin.tris; ++t) {
+                unsigned char* p = twin.data + 84 + 50u * (size_t)t;
+                unsigned char tmp[12];
+                memcpy(tmp, p + 24, 12);       /* swap v1 and v2 */
+                memmove(p + 24, p + 36, 12);
+                memcpy(p + 36, tmp, 12);
+            }
+        }
+        sim = thin_sim(NX, NY, NZ);
+        if (!sim) { stl_free(&twin); goto done; }
+        if (foilcfd_add_stl_memory(sim, stl.data, stl.size, &tr, &body) != FOILCFD_OK
+            || foilcfd_add_stl_memory(sim, twin.data, twin.size, &tr, &body2) != FOILCFD_OK
+            || foilcfd_step(sim, 0) != FOILCFD_OK) {
+            printf("  [FAIL] plate build: %s\n", foilcfd_last_error(sim));
+            ++g_failures;
+            stl_free(&twin);
+            goto done;
+        }
+        stl_free(&twin);
+        CALL(sim, foilcfd_get_body_info(sim, body, &bi));
+        cells1 = bi.solid_cells;
+        printf("    plate: %lld cells (%lld from the surface pass), %d thin of %lld triangles\n",
+               (long long)bi.solid_cells, (long long)bi.surface_cells, bi.thin_triangles,
+               (long long)bi.triangles);
+        expect(bi.voxel_rule == FOILCFD_VOXEL_INSIDE_SURFACE && bi.solid_cells > 0,
+               "a 0.2-cell plate is built inside+surface");
+        CALL(sim, foilcfd_read_field(sim, FOILCFD_FIELD_SOLID, NULL, solid, cells));
+        /* Every column under the plate (inset one cell from its edges) holds
+           a solid cell within the plate's layer; nothing solid stands more
+           than 1.5 cells from its mid-plane (the wall is one to two cells). */
+        for (z = 0; z < NZ; ++z)
+            for (x = 0; x < NX / 2; ++x) {
+                const int under = (x + 0.5 > c1[0] - h[0] + 1.0) && (x + 0.5 < c1[0] + h[0] - 1.0)
+                                  && (z + 0.5 > c1[2] - h[2] + 1.0) && (z + 0.5 < c1[2] + h[2] - 1.0);
+                int any = 0;
+                for (y = 0; y < NY; ++y) {
+                    const float v = solid[(size_t)x + NX * ((size_t)y + (size_t)NY * z)];
+                    if (v != 0.0f) { /* x < NX/2 holds the first plate only */
+                        any = 1;
+                        if (fabs(y + 0.5 - c1[1]) > 1.5) thickOk = 0;
+                    }
+                }
+                if (under && !any) columnsOk = 0;
+            }
+        expect(columnsOk, "every column under the plate meets a solid cell (no holes)");
+        expect(thickOk, "the plate's wall stands within 1.5 cells of its mid-plane");
+        CALL(sim, foilcfd_get_body_info(sim, body2, &bi));
+        expect(bi.voxel_rule == FOILCFD_VOXEL_INSIDE_SURFACE && bi.solid_cells == cells1,
+               "the same plate wound backwards gets the same cells");
+        foilcfd_destroy(sim); sim = NULL;
+        stl_free(&stl);
+    }
+
+    /* ---- c: the plate as a rotor (the re-voxelization path) ------------- */
+    {
+        const double c[3] = {24.4, 16.37, 20.2}, h[3] = {6.0, 0.1, 2.0};
+        const double e[3][3] = {{1, 0, 0}, {0, 1, 0}, {0, 0, 1}};
+        const double axis[3] = {0, 0, 1};
+        const double point[3] = {24.4 * 0.25, 16.37 * 0.25, 20.2 * 0.25};
+        foilcfd_rotor_loads rl;
+        stl_init(&stl, 12);
+        stl_box(&stl, c, e, h);
+        sim = thin_sim(NX, NY, NZ);
+        if (!sim) goto done;
+        CALL(sim, foilcfd_add_stl_memory(sim, stl.data, stl.size, &tr, &body));
+        CALL(sim, foilcfd_set_rotor(sim, body, axis, point, 2.0, 0));
+        CALL(sim, foilcfd_step(sim, 400));
+        CALL(sim, foilcfd_get_body_info(sim, body, &bi));
+        CALL(sim, foilcfd_get_rotor_loads(sim, body, &rl));
+        printf("    paddle rotor: %lld re-voxelizations, %lld cells now (%lld from the surface pass)\n",
+               (long long)rl.revoxelizations, (long long)bi.solid_cells, (long long)bi.surface_cells);
+        expect(rl.revoxelizations > 0 && bi.voxel_rule == FOILCFD_VOXEL_INSIDE_SURFACE
+                   && bi.surface_cells > 0 && bi.solid_cells >= 12 * 4,
+               "a thin rotor keeps its wall through re-voxelizations");
+        foilcfd_destroy(sim); sim = NULL;
+        stl_free(&stl);
+    }
+
+    /* ---- d: a thick sphere keeps exactly its inside-test cells ---------- */
+    {
+        const double c[3] = {24.3, 16.2, 20.4};
+        long long want;
+        stl_init(&stl, 2 * 24 * (12 - 1)); /* two per patch, one per pole patch */
+        stl_sphere(&stl, c, 7.3, 24, 12);
+        expect(stl.tris == 2 * 24 * (12 - 1), "the sphere mesh is complete (closed)");
+        want = convex_inside_count(&stl, NX, NY, NZ);
+        sim = thin_sim(NX, NY, NZ);
+        if (!sim) goto done;
+        CALL(sim, foilcfd_add_stl_memory(sim, stl.data, stl.size, &tr, &body));
+        CALL(sim, foilcfd_step(sim, 0));
+        CALL(sim, foilcfd_get_body_info(sim, body, &bi));
+        printf("    sphere r 7.3: %lld cells, the inside test on the host %lld\n",
+               (long long)bi.solid_cells, want);
+        expect(bi.voxel_rule == FOILCFD_VOXEL_INSIDE && bi.thin_triangles == 0 && bi.surface_cells == 0,
+               "a thick sphere is built by the inside test alone");
+        expect(bi.solid_cells == want, "the sphere's cell count is the inside test's, unchanged");
+    }
+done:
+    foilcfd_destroy(sim);
+    stl_free(&stl);
+    free(solid);
+}
+
 int main(void) {
     printf("%s\n", foilcfd_version_string());
     test_abi();
@@ -659,6 +981,7 @@ int main(void) {
     test_air();
     test_cube_air();
     test_motion();
+    test_thin_walls();
     printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

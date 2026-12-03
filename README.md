@@ -320,6 +320,13 @@ the road follow a car accelerating, a rotor spins up, a body pitches through a s
 body's load can also come back per STL triangle, split into pressure and shear, for a
 structural solver ([docs/SURFACE_LOADS.md](docs/SURFACE_LOADS.md)).
 
+A coarse grid still sees a thin part as a wall. A body's cells are those whose centre lies
+inside its closed surface, and where the part is thinner than one cell (a 1 mm motor bell on
+a 6 mm grid, a bracket, a sharp edge) every cell its surface crosses is solid as well, found
+with an exact triangle-box overlap test on the GPU. Bodies with no thin region keep exactly
+the cells they had; the result says per body which rule built it (`voxel_rule`), and the
+header's "Geometry" section says what the thicker-than-drawn walls do to the loads.
+
 A rotor doesn't have to be geometry. An actuator disk (a radial table of thrust and torque)
 or an actuator line (blades, sections, a polar, Viterna past stall, an optional Shen tip
 factor) puts its load into the air as a body force, through the exact difference method on
@@ -335,7 +342,7 @@ optionally cut into time frames, and downsampled flow frames in binary16,
 [docs/FIELD_FRAMES.md](docs/FIELD_FRAMES.md)). Build it with the `lib-*`
 presets ([BUILDING.md](BUILDING.md#headless-library-foilcfd-windows-and-linux)); `test_capi`
 is the C ABI's own test (a cube in a channel, moving grounds in resolved and real air, a
-spinning paddle, a cube at Re 80000, surface loads, speeds changed mid-run),
+spinning paddle, a cube at Re 80000, surface loads, speeds changed mid-run, thin walls),
 `test_rotor_models` checks the rotor models against momentum theory and a blade-element
 momentum solve (and that an idle model changes no bit), and `test_run` runs `foilcfd_run`
 end to end on cases it writes.

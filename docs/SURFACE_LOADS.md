@@ -130,6 +130,12 @@ Resolution limits, stated plainly:
   load of its whole strip, applied at its centroid. For a structural solver,
   spread a record over its triangle (the force is the integral over the
   facet), and do not apply it as a point load at the centroid.
+- A wall thinner than a cell (foilcfd.h, "Geometry": the body's
+  `voxel_rule` is `inside+surface`) stands one to two cells thick on the
+  grid, and its two faces are closer together than a cell. A link is given
+  to the nearest facet, which may belong to the opposite face, so the split
+  between the two faces of such a wall is approximate; their sum and the
+  body's total are unaffected.
 - Forces are in Newtons per facet, not pascals. A pressure is
   `pressure_force_n . n / area_m2` (negative pushes into the body).
 
