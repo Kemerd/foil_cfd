@@ -381,8 +381,7 @@ void surfaceSum(const std::string& b, double F[3]) {
 }
 
 void testFrames(const std::string& runner, const fs::path& dir) {
-    std::printf("Frames, load history and an actuator disk
-");
+    std::printf("Frames, load history and an actuator disk\n");
     // The disk: dT/dr rising linearly to 2 N/m at the 6 cm tip, T = 0.06 N,
     // a light swirl. It sits downstream of the cube.
     writeText(dir / "frames.json", R"({
@@ -417,8 +416,7 @@ void testFrames(const std::string& runner, const fs::path& dir) {
     const auto window = static_cast<std::int64_t>(std::ceil(0.75 * static_cast<double>(samples)));
     const auto fieldStep = static_cast<std::int64_t>(std::max(1.0, std::round(0.032 / dt)));
     const std::int64_t fieldCount = 1600 / fieldStep;
-    std::printf("    dt %.6g s: %lld samples every %lld steps, window %lld, %lld flow frames every %lld steps
-", dt,
+    std::printf("    dt %.6g s: %lld samples every %lld steps, window %lld, %lld flow frames every %lld steps\n", dt,
                 static_cast<long long>(samples), static_cast<long long>(every), static_cast<long long>(window),
                 static_cast<long long>(fieldCount), static_cast<long long>(fieldStep));
 
@@ -429,8 +427,7 @@ void testFrames(const std::string& runner, const fs::path& dir) {
     if (!twoBodies) return;
     const Value* model = bodies->a[1].find("rotor_model");
     const double thrust = numAt(bodies->a[1], {"rotor", "thrust_n"});
-    std::printf("    disk thrust %.5f N (table 0.06)
-", thrust);
+    std::printf("    disk thrust %.5f N (table 0.06)\n", thrust);
     expect(model && model->isString() && model->s == "disk", "the disk is listed as rotor_model disk");
     expect(std::fabs(thrust - 0.06) < 0.01 * 0.06, "the disk reports the table's thrust (1%)");
 
@@ -493,8 +490,7 @@ void testFrames(const std::string& runner, const fs::path& dir) {
             err += (weighted[q] - mean[q]) * (weighted[q] - mean[q]);
         }
         err = std::sqrt(err);
-        std::printf("    frames' weighted mean (%.5f, %.5f, %.5f) N, mean force (%.5f, %.5f, %.5f) N
-", weighted[0],
+        std::printf("    frames' weighted mean (%.5f, %.5f, %.5f) N, mean force (%.5f, %.5f, %.5f) N\n", weighted[0],
                     weighted[1], weighted[2], mean[0], mean[1], mean[2]);
         expect(std::isfinite(err) && mean[0] > 0.0 && err < 2e-3 * std::fabs(mean[0]) + 1e-6,
                "the frames' sample-weighted mean is the body's mean force (0.2%)");
