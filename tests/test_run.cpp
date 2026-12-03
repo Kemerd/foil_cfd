@@ -546,8 +546,7 @@ void testFrames(const std::string& runner, const fs::path& dir) {
                 at<std::uint16_t>(b, data + 2 * 24 * 8 * 8 + 2 * (static_cast<std::size_t>(i) + 24 * (j + 8 * k))));
         };
         const float up = speedAt(1, 4, 4), in = speedAt(7, 3, 3), pin = pressureAt(7, 3, 3);
-        std::printf("    upstream block %.3f m/s, block inside the cube %g / %g
-", up, in, pin);
+        std::printf("    upstream block %.3f m/s, block inside the cube %g / %g\n", up, in, pin);
         expect(std::fabs(up - 10.0f) < 1.0f, "the block near the inlet moves at the inflow (10%)");
         expect(std::isnan(in) && std::isnan(pin), "the block inside the cube is NaN in both quantities");
     } else {
