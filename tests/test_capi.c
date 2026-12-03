@@ -21,8 +21,10 @@
  *      with the wall model: a floor running with the flow carries under a
  *      fifth of the friction of the same floor at rest, the floor at rest
  *      carries flat-plate friction (between half the laminar Blasius value
- *      and twice the turbulent 1/7-power value at its length), and a cube
- *      at Re 80000 has a drag coefficient in the band of a bluff cube.
+ *      and twice the turbulent 1/7-power value, measured on the 96 mm a
+ *      floor of twice the length adds, so the inlet's push on the floor's
+ *      upstream face cancels), and a cube at Re 80000 has a drag
+ *      coefficient in the band of a bluff cube.
  *   6. Wall model on and off: reported, and a bad value refused.
  *   7. Surface forces: per-triangle forces sum to the body's force, the
  *      front face is pushed downstream, triangles come back placed.
@@ -318,9 +320,11 @@ done:
 /* 3. Moving ground: friction at rest vs. running with the flow              */
 /* ------------------------------------------------------------------------ */
 /* Mean floor drag [N] over 4 samples, 400 steps apart, after a warm-up.
-   nu, dx and the wall treatment set the regime; walls_out gets what the
-   library reports it ran, cells_out its wall-model cell count. */
-static double ground_drag_in(double groundSpeed, double nu, double dx, int warm, int every,
+   nx cells of tunnel length (the floor is nx - 1 of them: the inlet column
+   stays fluid); nu, dx and the wall treatment set the regime; walls_out
+   gets what the library reports it ran, cells_out its wall-model cell
+   count. */
+static double ground_drag_nx(int nx, double groundSpeed, double nu, double dx, int warm, int every,
                              int32_t walls, int32_t* walls_out, int32_t* cells_out) {
     foilcfd_config cfg;
     foilcfd_sim* sim = NULL;
@@ -330,7 +334,7 @@ static double ground_drag_in(double groundSpeed, double nu, double dx, int warm,
     double sum = 0.0;
     int i;
     foilcfd_config_defaults(&cfg);
-    cfg.nx = 96; cfg.ny = 32; cfg.nz = 24;
+    cfg.nx = nx; cfg.ny = 32; cfg.nz = 24;
     cfg.cell_size_m = dx;
     cfg.inflow_ms[0] = 10.0;
     cfg.kinematic_viscosity_m2s = nu;
@@ -356,6 +360,12 @@ done:
     return NAN;
 }
 
+/* The 96-cell tunnel every floor check but the friction one uses. */
+static double ground_drag_in(double groundSpeed, double nu, double dx, int warm, int every,
+                             int32_t walls, int32_t* walls_out, int32_t* cells_out) {
+    return ground_drag_nx(96, groundSpeed, nu, dx, warm, every, walls, walls_out, cells_out);
+}
+
 /* tau about 0.55: a laminar layer the grid resolves. */
 static double ground_drag(double groundSpeed) {
     return ground_drag_in(groundSpeed, 2.0e-2, 0.01, 2400, 100, FOILCFD_WALLS_MODELLED, NULL, NULL);
@@ -375,21 +385,43 @@ static void test_ground(void) {
 /* ------------------------------------------------------------------------ */
 /* 5. Real air at millimetre cells (the RC-car regime)                      */
 /* ------------------------------------------------------------------------ */
-/* Flat-plate friction [N] on the test floor (96 x 24 cells at 1 mm, 10 m/s,
-   nu 1.5e-5, rho 1.225) from the plate-length Reynolds number:
+/* Flat-plate friction [N] on the first len metres of the test floor (24
+   cells of span at 1 mm, 10 m/s, nu 1.5e-5, rho 1.225) from the
+   plate-length Reynolds number:
    laminar (Blasius)       Cf = 1.328 / sqrt(Re_L)
    turbulent (1/7 power)   Cf = 0.074 / Re_L^(1/5)
-   F = Cf * 1/2 rho U^2 * area. */
-static double plate_friction(int turbulent) {
-    const double u = 10.0, nu = 1.5e-5, rho = 1.225, len = 0.096, span = 0.024;
+   F = Cf * 1/2 rho U^2 * area. Both laws are powers of the length
+   (F ~ len^0.5 and len^0.8), so the friction of the stretch from len1 to
+   len2 is plate_friction(len2) - plate_friction(len1) exactly. */
+static double plate_friction(int turbulent, double len) {
+    const double u = 10.0, nu = 1.5e-5, rho = 1.225, span = 0.024;
     const double re = u * len / nu;
     const double cf = turbulent ? 0.074 / pow(re, 0.2) : 1.328 / sqrt(re);
     return cf * 0.5 * rho * u * u * len * span;
 }
 
+/* Skin friction of a real-air floor at rest [N]: the 191-cell floor's drag
+   less the 95-cell floor's, i.e. the friction of the 96 mm the longer floor
+   adds. A floor's drag alone is not its friction: the inlet column at
+   y = 0 stays fluid (the inlet rewrites it every step), so the floor's
+   first cell has an upstream face one cell high, and the inflow's momentum
+   bounces off it, rho U^2 times that face for each side of the exchange.
+   Measured: 0.0050 N for the 95 mm floor on bounce-back and 0.0060 N for
+   191 mm, so about 0.004 N of either is that face and the friction is the
+   remainder. Both tunnels share the inlet, the face and the leading edge,
+   so the difference keeps only the added stretch. */
+static double floor_friction(int32_t walls) {
+    const double s = ground_drag_nx(96, 0.0, 1.5e-5, 0.001, 3200, 400, walls, NULL, NULL);
+    const double l = ground_drag_nx(192, 0.0, 1.5e-5, 0.001, 4800, 400, walls, NULL, NULL);
+    return l - s;
+}
+
 static void test_air(void) {
-    double fixedDrag, movingDrag, fixedBB, movingBB;
-    const double lamF = plate_friction(0), turbF = plate_friction(1);
+    double fixedDrag, movingDrag, fixedBB, movingBB, friction, frictionBB;
+    /* The stretch the longer floor adds: from 95 to 191 mm (nx - 1 cells). */
+    const double len1 = 0.095, len2 = 0.191;
+    const double lamF = plate_friction(0, len2) - plate_friction(0, len1);
+    const double turbF = plate_friction(1, len2) - plate_friction(1, len1);
     int32_t walls = -1, cells = -1;
     printf("Real air, 1 mm cells (nu 1.5e-5, tau at its floor)\n");
     fixedDrag = ground_drag_in(0.0, 1.5e-5, 0.001, 3200, 400, FOILCFD_WALLS_MODELLED, &walls, &cells);
@@ -398,14 +430,18 @@ static void test_air(void) {
            fixedDrag, movingDrag, (int)cells);
     expect(walls == FOILCFD_WALLS_MODELLED && cells > 0, "the wall model ran, on the floor's cells");
     expect(isfinite(fixedDrag) && fixedDrag > 0.0, "real air: a floor at rest is dragged downstream");
-    printf("    flat-plate theory: laminar %.5f N, turbulent %.5f N\n", lamF, turbF);
-    expect(isfinite(fixedDrag) && fixedDrag >= 0.5 * lamF && fixedDrag <= 2.0 * turbF,
+    friction = floor_friction(FOILCFD_WALLS_MODELLED);
+    printf("    skin friction of the 96 mm from 95 to 191 mm: %.5f N; flat-plate theory: laminar %.5f N, "
+           "turbulent %.5f N\n", friction, lamF, turbF);
+    expect(isfinite(friction) && friction >= 0.5 * lamF && friction <= 2.0 * turbF,
            "real air: the floor at rest carries flat-plate friction (half laminar to twice turbulent)");
     expect(isfinite(movingDrag) && fabs(movingDrag) < 0.2 * fabs(fixedDrag),
            "real air: a floor running with the flow carries under a fifth of that");
     fixedBB = ground_drag_in(0.0, 1.5e-5, 0.001, 3200, 400, FOILCFD_WALLS_BOUNCE_BACK, &walls, &cells);
     movingBB = ground_drag_in(10.0, 1.5e-5, 0.001, 3200, 400, FOILCFD_WALLS_BOUNCE_BACK, NULL, NULL);
     printf("    bounce-back: floor drag at rest %.5f N, running with the flow %.5f N\n", fixedBB, movingBB);
+    frictionBB = floor_friction(FOILCFD_WALLS_BOUNCE_BACK);
+    printf("    bounce-back: skin friction of the same 96 mm %.5f N\n", frictionBB);
     expect(walls == FOILCFD_WALLS_BOUNCE_BACK && cells == 0, "bounce-back ran when asked, with no wall-model cells");
     expect(isfinite(fixedBB) && fixedBB > 0.0 && isfinite(movingBB) && fabs(movingBB) < 0.2 * fabs(fixedBB),
            "bounce-back keeps the same ordering");

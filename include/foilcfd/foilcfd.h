@@ -141,10 +141,16 @@
  *     mean.
  *  Measured with this library (test_capi), wall model on, 10 m/s:
  *   - Real air (nu 1.5e-5), dx 1 mm, tau 0.5005, a 96 x 32 x 24 tunnel: a
- *     floor at rest 0.0078 N, the same floor running with the flow
+ *     floor at rest 0.0079 N, the same floor running with the flow
  *     -0.0004 N (5 %); plain bounce-back 0.0051 N and 0.0004 N. The air over
  *     the moving floor stays within 10 % of the inflow (the empty tunnel's
- *     own spread is 2 %).
+ *     own spread is 2 %). Most of the floor-at-rest figure is not friction:
+ *     the inlet column at y = 0 stays fluid, so the floor's first cell has
+ *     an upstream face the inflow bounces off, about 0.004 N whatever the
+ *     floor's length. The friction is the drag a floor of twice the length
+ *     adds: 0.0011 N with the wall model and 0.0008 N on bounce-back for
+ *     the stretch from 95 to 191 mm, where a laminar (Blasius) plate
+ *     carries 0.0003 N and a turbulent (1/7-power) one 0.0009 N.
  *   - A sharp cube of 12 cells in real air (Re 80000 asked; the clamp gives
  *     an effective Re of 5760 to the grid, the LES the rest), 6.25 %
  *     blockage: Cd 0.98, scatter 0.3 %. A cube in free stream has about
@@ -155,15 +161,20 @@
  *     resolved cube at Re 60 Cd 2.15 (the cap moves resolved results a few
  *     per cent: 2.09 and 1.42 N with the magic Lambda).
  *  What stays qualitative at the tau floor: skin friction on a surface at
- *  rest. The grid's effective Reynolds number is about a fourteenth of the
- *  real one and the law of the wall is a turbulent law, so a smooth
- *  floor reads 0.0078 N where a laminar plate of that size carries about
- *  0.0007 N (Blasius) and a turbulent one about 0.001 N. Treat friction-
- *  dominated numbers as an upper bound; pressure loads (bluff-body drag,
- *  the ground's effect through pressure, rotor thrust) are what this regime
- *  measures. Since tau - 0.5 = 3 nu u_ref_lat / (U_ref dx), a finer cell, a
- *  higher lattice_speed (up to 0.12) or a higher viscosity (a lower
- *  Reynolds number) raises tau.
+ *  rest lands in the band between laminar and turbulent flat-plate theory
+ *  (above), no closer. The grid's effective Reynolds number is about a
+ *  fourteenth of the real one and the law of the wall is a turbulent law,
+ *  so a laminar layer reads up to about three times Blasius. Pressure
+ *  loads (bluff-body drag, the ground's effect through pressure, rotor
+ *  thrust) are what this regime measures best. The cells next to a wall
+ *  relax with the same Smagorinsky term as the bulk: at the floor tau that
+ *  strain-adaptive term is what keeps the first layer stable, and a
+ *  wall-law eddy viscosity in its place (van Driest's mixing length, as
+ *  in Malaspinas & Sagaut 2014) ran away on every real-air case
+ *  (src/sim/lbm_core.cu has the derivation). Since
+ *  tau - 0.5 = 3 nu u_ref_lat / (U_ref dx), a finer cell, a higher
+ *  lattice_speed (up to 0.12) or a higher viscosity (a lower Reynolds
+ *  number) raises tau.
  *  FOILCFD_WALLS_BOUNCE_BACK keeps the cap and the two-step loads but drops
  *  the wall model.
  *

@@ -4,14 +4,16 @@
  * (GPU). Proves that a change which adds an optional feature (the rotor
  * models of ABI 3) leaves a run without that feature bit for bit the same.
  *
- *   test_bitident record  <file>   run the case, write the field hash
- *   test_bitident compare <file>   run the case, compare with the hash
+ *   test_bitident record  <file> [bounce-back]   run the case, write the field hash
+ *   test_bitident compare <file> [bounce-back]   run the case, compare with the hash
  *
  * It calls only functions that ABI 2 already had (create, add_stl_memory,
  * set_ground, step, read_field), so the same executable runs against an
  * older foilcfd library placed beside it: record with one build's library,
  * swap the library file, compare with the other's. The case: a cube over a
- * moving ground in a channel, 800 steps, wall model on (the default). The
+ * moving ground in a channel, 800 steps, wall model on (the default), or
+ * off with "bounce-back" (foilcfd_config::wall_treatment, ABI 2): a change
+ * to the wall model alone must leave that run bit for bit the same. The
  * hash is FNV-1a 64 over the bit patterns of the whole velocity and
  * pressure fields and of the solid mask, read back after the last step.
  *
@@ -60,8 +62,9 @@ static void unit_box(unsigned char* out /* 84 + 12 * 50 bytes */) {
     }
 }
 
-/* Run the case and hash the fields; 0 on failure. */
-static int run_hash(uint64_t* hash) {
+/* Run the case and hash the fields; 0 on failure. walls is a
+   foilcfd_wall_treatment value. */
+static int run_hash(uint64_t* hash, int32_t walls) {
     foilcfd_config cfg;
     foilcfd_sim* sim = NULL;
     foilcfd_transform tr;
@@ -77,6 +80,7 @@ static int run_hash(uint64_t* hash) {
     cfg.nx = NX; cfg.ny = NY; cfg.nz = NZ;
     cfg.cell_size_m = 0.01;
     cfg.inflow_ms[0] = 8.0;
+    cfg.wall_treatment = walls;
     if (foilcfd_create(&cfg, &sim) != FOILCFD_OK) goto done;
     unit_box(stl);
     memset(&tr, 0, sizeof tr);
@@ -105,12 +109,16 @@ done:
 int main(int argc, char** argv) {
     uint64_t h = 0;
     FILE* f;
-    if (argc != 3 || (strcmp(argv[1], "record") != 0 && strcmp(argv[1], "compare") != 0)) {
-        fprintf(stderr, "usage: test_bitident record|compare <file>\n");
+    int32_t walls = FOILCFD_WALLS_MODELLED;
+    if (argc < 3 || argc > 4 || (strcmp(argv[1], "record") != 0 && strcmp(argv[1], "compare") != 0)
+        || (argc == 4 && strcmp(argv[3], "bounce-back") != 0)) {
+        fprintf(stderr, "usage: test_bitident record|compare <file> [bounce-back]\n");
         return 2;
     }
-    printf("%s, ABI %u\n", foilcfd_version_string(), (unsigned)foilcfd_abi_version());
-    if (!run_hash(&h)) return 1;
+    if (argc == 4) walls = FOILCFD_WALLS_BOUNCE_BACK;
+    printf("%s, ABI %u, %s\n", foilcfd_version_string(), (unsigned)foilcfd_abi_version(),
+           walls == FOILCFD_WALLS_BOUNCE_BACK ? "bounce-back walls" : "wall model");
+    if (!run_hash(&h, walls)) return 1;
     printf("field hash %016llx\n", (unsigned long long)h);
     if (strcmp(argv[1], "record") == 0) {
         f = fopen(argv[2], "wb");
