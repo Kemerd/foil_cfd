@@ -56,6 +56,18 @@
  *     "device": { "index": -1, "uuid": "GPU-..." }      (optional)
  *   }
  *
+ * Geometry. Every "stl" must be a closed mesh. Its cells are those whose
+ * centre lies inside it, plus, where the part is thinner than one cell
+ * (a sheet, a motor bell, a sharp edge, a part smaller than a cell), every
+ * cell its surface crosses, so a thin wall stays a wall on a coarse grid
+ * (foilcfd.h, "Geometry: how a body becomes cells"). The result's
+ * bodies[i].geometry says which rule built each body:
+ *   "voxel_rule": "inside" | "inside+surface", "thin_triangles": n,
+ *   "surface_cells": n (included in "solid_cells"),
+ * and "inside+surface" adds a warning: those walls stand one to two cells
+ * thick, thicker than drawn. A body that still has no cell lies outside the
+ * domain or is not closed, and the build is refused.
+ *
  * Rotor models. A body with "rotor_model" has no STL: it is an actuator disk
  * or an actuator line (foilcfd.h, "Rotor models"). stl, scale, rotation_*,
  * translation_m and motion are refused on it; "rotor" gives its speed (rpm
@@ -817,7 +829,21 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
         geo.set("open_edges", Value::number(static_cast<double>(bi.open_edges)));
         geo.set("solid_cells", Value::number(static_cast<double>(bi.solid_cells)));
         geo.set("odd_parity_rows", Value::number(bi.odd_parity_rows));
+        // The voxel rule (foilcfd.h, "Geometry"): "inside" = cell centres
+        // inside the surface only; "inside+surface" = the body has regions
+        // thinner than a cell whose crossed cells were made solid too.
+        const bool surfaced = bi.voxel_rule == FOILCFD_VOXEL_INSIDE_SURFACE;
+        geo.set("voxel_rule", Value::string(surfaced ? "inside+surface" : "inside"));
+        geo.set("thin_triangles", Value::number(bi.thin_triangles));
+        geo.set("surface_cells", Value::number(static_cast<double>(bi.surface_cells)));
         b.set("geometry", std::move(geo));
+        if (surfaced)
+            warnings.push(Value::string(s.name + ": " + std::to_string(bi.thin_triangles)
+                                        + " triangles bound material thinner than a cell; their "
+                                          "crossed cells were made solid ("
+                                        + std::to_string(bi.surface_cells)
+                                        + " cells), so those walls stand one to two cells thick, "
+                                          "thicker than drawn. A finer cell_size_m resolves them."));
         if (bi.open_edges > 0 || bi.odd_parity_rows > 0)
             warnings.push(Value::string(s.name + ": the STL is not watertight (" + std::to_string(bi.open_edges)
                                         + " open edges, " + std::to_string(bi.odd_parity_rows)

@@ -66,6 +66,54 @@
  *  over the settled part of a run, not the first steps.
  *
  * ==========================================================================
+ *  Geometry: how a body becomes cells
+ * ==========================================================================
+ *  A body must be a CLOSED triangle mesh (watertight; open edges are counted
+ *  in foilcfd_body_info::open_edges and leaky rays left as air). Its cells
+ *  come from two rules:
+ *   - Inside test (every body): a cell is solid when its centre lies inside
+ *     the closed surface (a +x ray-parity test per cell row). The half-way
+ *     bounce-back wall then sits within half a cell of the true surface, so
+ *     material a cell or more thick keeps its size on average.
+ *   - Surface pass (thin regions only): a triangle whose material is
+ *     thinner than one cell, measured along its inward normal from four
+ *     points on it (centroid and the centroid-vertex midpoints), also makes
+ *     solid every cell it actually crosses (exact triangle-box overlap,
+ *     Akenine-Moeller 2001; touching counts). A 1 mm motor bell on a 6 mm
+ *     grid, a sheet-metal bracket, a sharp trailing edge or a part smaller
+ *     than a cell therefore stays a closed wall instead of a sieve or
+ *     nothing. The inward side follows the winding, flipped as a whole when
+ *     the mesh's signed volume is negative.
+ *  The rule is decided per triangle, so a body with no region thinner than
+ *  a cell gets exactly the inside-test cells (bit for bit what the library
+ *  built before the surface pass existed), and foilcfd_body_info reports
+ *  FOILCFD_VOXEL_INSIDE. A body with thin regions reports
+ *  FOILCFD_VOXEL_INSIDE_SURFACE, the thin triangle count and the cells the
+ *  pass added. What that does to the numbers:
+ *   - Volume: a thin region becomes one to two cells thick (each face's
+ *     wall lands on the outer face of a crossed cell, up to a cell outside
+ *     the drawn surface). A 1 mm wall on a 6.25 mm grid is drawn about
+ *     6 to 12 times its real thickness: blockage and pressure drag of that
+ *     part are those of the thicker wall. Thick parts of the same body are
+ *     unchanged. The moment reference is a point the caller gives (or the
+ *     transform translation), never a cell centroid, so it does not move.
+ *   - Wall model: the added cells are ordinary walls. Their normals come
+ *     from the occupancy of each side (the fluid cells on either face of a
+ *     thin wall see the wall on their own side), and y+ is sampled two
+ *     cells out as everywhere; the wall position, not the law, carries the
+ *     up-to-one-cell offset.
+ *   - Surface loads: links are still given to the nearest triangle, so on a
+ *     wall thinner than a cell a link from one face may be given to a facet
+ *     of the other face (they are closer together than a cell). The body's
+ *     total is unaffected; split loads between the two faces of a thin wall with
+ *     care (docs/SURFACE_LOADS.md).
+ *   - Rotors: thickness is a property of the rigid mesh, measured once at
+ *     the build; every re-voxelization runs the surface pass on the turned
+ *     thin triangles, at a cost proportional to their crossed cells.
+ *  A body that still voxelizes to no cell lies outside the domain or is
+ *  not closed (FOILCFD_ERR_GEOMETRY).
+ *
+ * ==========================================================================
  *  Resolution: when the walls can be trusted
  * ==========================================================================
  *  tau = 0.5 + 3 nu dt / dx^2 (foilcfd_info::tau) says how much of the
@@ -144,7 +192,8 @@
  *  Galilean-invariant form of Wen et al. (2014):
  *    dP = (c_q - u_w) f_q + (c_q + u_w) f_q~ ,  f_q~ the returned population.
  *  The body is re-voxelized at its current angle every N steps on the GPU
- *  (ray parity over a sub-box hugging its swept cylinder). Cells the blade
+ *  (ray parity over a sub-box hugging its swept cylinder, plus the surface
+ *  pass for regions thinner than a cell; see "Geometry"). Cells the blade
  *  sweeps into are emptied; cells it leaves are refilled with the
  *  equilibrium of their fluid neighbours. N defaults to the step count in
  *  which the tip travels half a cell (at u_ref_lat = 0.08 a tip at the
@@ -159,7 +208,9 @@
  *  Limits, stated plainly:
  *   - Stair-step geometry: the blade is resolved only as well as dx allows.
  *     A blade a few cells thick gives qualitative thrust; resolve the chord
- *     with 20+ cells for numbers you want to trust.
+ *     with 20+ cells for numbers you want to trust. A blade (or a motor
+ *     bell) thinner than a cell is kept as a wall by the surface pass but
+ *     drawn one to two cells thick ("Geometry").
  *   - The wall velocity is stored per FLUID cell, not per link: a cell
  *     touching several walls carries the mean of their velocities at its
  *     link midpoints (a wheel's contact patch with the road, a blade root at
@@ -373,6 +424,14 @@ typedef struct foilcfd_rotor_loads {
     int32_t revoxelize_every;/**< Steps between re-voxelizations in use. */
 } foilcfd_rotor_loads;
 
+/** @brief How a body's cells were chosen (foilcfd_body_info::voxel_rule). */
+typedef enum foilcfd_voxel_rule {
+    FOILCFD_VOXEL_INSIDE         = 0, /**< Cells whose centre is inside the
+                                           closed surface (ray parity) only. */
+    FOILCFD_VOXEL_INSIDE_SURFACE = 1  /**< Those plus every cell a triangle of
+                                           a sub-cell-thin region crosses. */
+} foilcfd_voxel_rule;
+
 /** @brief What the voxelizer made of one body (valid after the first step). */
 typedef struct foilcfd_body_info {
     int64_t triangles;       /**< Triangles loaded. */
@@ -385,6 +444,15 @@ typedef struct foilcfd_body_info {
     int32_t box[6];          /**< Voxelization sub-box {x0,y0,z0,x1,y1,z1} in cells
                                   (a rotor's covers its whole swept cylinder). */
     double  tip_radius_m;    /**< Rotor: largest vertex distance from the axis [m]. */
+    /* ---- ABI 3: the voxel rule (see "Geometry: how a body becomes cells").
+       ---- */
+    int64_t surface_cells;   /**< Cells the last voxelization's surface pass
+                                  added on top of the inside test (0 when
+                                  voxel_rule is FOILCFD_VOXEL_INSIDE). Included
+                                  in solid_cells. */
+    int32_t thin_triangles;  /**< Triangles bounding material thinner than a
+                                  cell (their crossed cells are solid). */
+    int32_t voxel_rule;      /**< foilcfd_voxel_rule that built the body. */
 } foilcfd_body_info;
 
 /** @brief Run information: scaling, clock, honesty numbers. */
