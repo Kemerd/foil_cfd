@@ -516,6 +516,7 @@ struct CaseSpec {
     bool   groundOn = false;
     double groundVel[3] = {0, 0, 0};
     Table  speedTable;              ///< motion.speed_ms (empty: none).
+    Table  yawTable;                ///< motion.yaw_deg, in radians (empty: none).
     double inflowLen = 0.0;         ///< |inflow| at the build [m/s].
     // ---- the batch run's own keys (foilcfd_live accepts and ignores them) ----
     const Value* run = nullptr;
@@ -680,14 +681,27 @@ inline void parseCase(const fs::path& casePath, CaseSpec& cs) {
         fieldDown = static_cast<int>(wholeIn(need(*ff, "downsample", "field_frames"), "field_frames.downsample",
                                              1.0, 64.0));
     }
-    // motion: the body's speed over time
+    // motion: the body's speed over time, and the inflow's yaw over time
+    // (the body's heading to its path: foilcfd_set_inflow_yaw). Either or
+    // both; a yaw needs the periodic side walls the library asks for, said
+    // here so the case is refused before the build.
     Table& speedTable = cs.speedTable;
+    Table& yawTable = cs.yawTable;
     if (const Value* m = c.find("motion")) {
-        onlyKeys(*m, "motion", {"speed_ms"});
+        onlyKeys(*m, "motion", {"speed_ms", "yaw_deg"});
         const Value* sp = m->find("speed_ms");
-        if (!sp) throw CaseError("motion needs speed_ms");
-        speedTable = table(*sp, "motion.speed_ms", 0.0, 1000.0);
-        if (!(speedTable.maxAbs() > 0.0)) throw CaseError("motion.speed_ms is 0 throughout");
+        const Value* yw = m->find("yaw_deg");
+        if (!sp && !yw) throw CaseError("motion needs speed_ms, yaw_deg or both");
+        if (sp) {
+            speedTable = table(*sp, "motion.speed_ms", 0.0, 1000.0);
+            if (!(speedTable.maxAbs() > 0.0)) throw CaseError("motion.speed_ms is 0 throughout");
+        }
+        if (yw) {
+            yawTable = table(*yw, "motion.yaw_deg", -FOILCFD_MAX_INFLOW_YAW_DEG, FOILCFD_MAX_INFLOW_YAW_DEG,
+                             3.14159265358979323846 / 180.0);
+            if (cfg.side_walls != FOILCFD_SIDES_PERIODIC)
+                throw CaseError("motion.yaw_deg turns the inflow across the tunnel: give domain.side_walls \"periodic\"");
+        }
     }
     if (const Value* lat = c.find("lattice")) {
         onlyKeys(*lat, "lattice", {"speed", "reference_speed_ms"});
@@ -827,6 +841,8 @@ inline void parseCase(const fs::path& casePath, CaseSpec& cs) {
     double& inflowLen = cs.inflowLen;
     inflowLen = std::sqrt(cfg.inflow_ms[0] * cfg.inflow_ms[0] + cfg.inflow_ms[1] * cfg.inflow_ms[1]
                                  + cfg.inflow_ms[2] * cfg.inflow_ms[2]);
+    if (yawTable.on() && !(inflowLen > 0.0))
+        throw CaseError("motion.yaw_deg needs inflow_ms to give the direction it turns from");
     if (speedTable.on()) {
         if (!(inflowLen > 0.0))
             throw CaseError("motion.speed_ms needs inflow_ms to give the direction of travel");
@@ -891,6 +907,8 @@ inline foilcfd_sim* createSim(const CaseSpec& cs) {
             check(foilcfd_set_rotor(sim, idx, s.axis, s.point, s.omega, s.revoxEvery), sim, "rotor");
     }
     if (cs.groundOn) check(foilcfd_set_ground(sim, 1, cs.groundVel), sim, "ground");
+    // A yaw table starts the run at its first row (the ground turns with it).
+    if (cs.yawTable.on()) check(foilcfd_set_inflow_yaw(sim, cs.yawTable.at(0.0)), sim, "inflow yaw");
 
     // ---- the scene is in: hand the handle to the caller ----
     closer.s = nullptr;

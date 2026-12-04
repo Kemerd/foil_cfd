@@ -482,6 +482,15 @@ public:
     /// are ignored.
     void setInletSpeed(float uLat);
 
+    /// @brief Turn the inflow about the tunnel's up (+y) by @p yawRad,
+    /// right-handed: the inlet then runs at u (cos, 0, -sin) with u the
+    /// (ramped) inlet speed. A body yawing to the oncoming air, seen from
+    /// the body. The side walls must let the cross flow through (periodic
+    /// z); the caller checks that. Not finite or |yaw| >= 90 degrees is
+    /// ignored; 0 is the plain inlet bit for bit.
+    /// @param yawRad The yaw [rad].
+    void setInletYaw(float yawRad);
+
     /// @brief Replace the flag field from DEVICE memory without a restart: the
     /// moving-body path (a rotor re-voxelized at its new angle). Builds the
     /// edit mask on the device, swaps the flags, zeroes newly solid cells and

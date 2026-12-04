@@ -46,7 +46,7 @@ The case is the one `foilcfd_run` reads, through the same parser
 (`src/tools/foilcfd_case.h`), and is refused the same way (exit 2). Its
 `run`, `history`, `surface_loads` and `field_frames` keys are accepted and
 left unused: a live run lasts until it is told to stop. Speed tables
-(`motion.speed_ms`, a rotor's `rpm` table) play over simulated time until a
+(`motion.speed_ms`, `motion.yaw_deg`, a rotor's `rpm` table) play over simulated time until a
 command sets that speed by hand.
 
 Every STL body's surface is measured on every step call (the pressure needs
@@ -326,6 +326,7 @@ One per line, words separated by spaces. Each is answered by an event.
 | `resume` | Step again. |
 | `rotor <i> rpm <x>` / `rotor <i> omega <x>` | Set body i's rotor speed. Capped at the speed the case built for (the time step was fixed by it), with the sign kept; refused for a disk (its loading is one operating point) and for a body that is not a rotor. The rotor's table stops playing. |
 | `inflow <m/s>` | Set the inflow speed along the case's inflow direction (a moving ground follows in proportion). Capped at the reference speed; refused when the case has no inflow direction. The speed table stops playing. |
+| `yaw <deg>` | Turn the inflow about the tunnel's up (+y), right-handed: the air then meets the bodies at that angle, as a car's sideslip in a turn does (`foilcfd_set_inflow_yaw`; a moving ground turns with it). Clamped to +-45 degrees; refused when the case has no inflow direction or its side walls are not `periodic` (the cross flow must leave through one side and come back in through the other). The yaw table stops playing. |
 | `slice <x\|y\|z> <m>` | Move the plane: its normal and its tunnel-frame coordinate (clamped into the grid). |
 | `quantity <speed\|pressure\|vorticity\|q>` | The plane's scalar (`q`: see "Q on the plane"). |
 | `velocity <on\|off>` | Send the velocity planes or not. |

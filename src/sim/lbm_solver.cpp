@@ -91,6 +91,13 @@ struct LBMSolver::Impl {
     /// outlet the app has always run with.
     float outletRho = 0.0f;
 
+    /// The inflow's yaw about the tunnel's up (setInletYaw), as its cosine
+    /// and sine: the inlet runs at u (cos, 0, -sin). 1 / 0, the app's, is the
+    /// plain inlet along +x, and the kernel then sees exactly what it always
+    /// did (u * 1 is u, and the cross term is 0).
+    float inletCos = 1.0f;
+    float inletSin = 0.0f;
+
     /// Wall numerics of the headless library (setWallNumerics); 0 / false
     /// are the app's.
     float oddTauMax = 0.0f;
@@ -1505,7 +1512,11 @@ cudaError_t LBMSolver::stepN(int n) {
         params.smagorinskyCs = kSmagorinskyCs;
         // Ramped inlet: eases from rest over the startup window so the inlet
         // never over-drives the still-developing field (no impulsive shock).
-        params.uInlet = s.effectiveU();
+        // A yawed inflow turns the ramped speed about the tunnel's up: the
+        // x part stays the inlet's own and the cross part goes to w.
+        const float uNow = s.effectiveU();
+        params.uInlet = uNow * s.inletCos;
+        params.wInlet = -uNow * s.inletSin;
         params.outletRho = s.outletRho;
         params.oddTauMax = s.oddTauMax;
         params.wallDensityLocal = s.wallDensityLocal;
@@ -2700,6 +2711,21 @@ void LBMSolver::setInletSpeed(float uLat) {
     // The low-Mach cap (plus rounding slack) is the hard limit of the method.
     if (!std::isfinite(uLat) || uLat < 0.0f || uLat > kMaxULat * 1.0001f) return;
     impl_->scaling.u_lat = uLat;
+}
+
+void LBMSolver::setInletYaw(float yawRad) {
+    // Anything not finite, or a yaw the inlet cannot hold as an inlet (the
+    // air must still enter through the -x face: under 90 degrees either way),
+    // is ignored, as setInletSpeed ignores a speed past the cap.
+    if (!std::isfinite(yawRad) || std::fabs(yawRad) >= 1.5707963f) return;
+    if (yawRad == 0.0f) {
+        // Exactly the plain inlet (cos 0 is 1 in float, sin 0 is 0).
+        impl_->inletCos = 1.0f;
+        impl_->inletSin = 0.0f;
+        return;
+    }
+    impl_->inletCos = std::cos(yawRad);
+    impl_->inletSin = std::sin(yawRad);
 }
 
 void LBMSolver::setWallNumerics(float oddTauMax, bool wallDensityLocal) {

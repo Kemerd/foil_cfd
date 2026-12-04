@@ -490,6 +490,11 @@ static void test_motion(void) {
     g[0] = 0.0; g[1] = 5.0;
     expect(foilcfd_set_ground(sim, 1, g) == FOILCFD_ERR_INVALID_ARGUMENT, "a ground moving vertically is refused");
     expect(foilcfd_set_ground(sim, 0, g) == FOILCFD_ERR_STATE, "the ground cannot be removed after the build");
+    /* the inflow's yaw: slip side walls cannot pass its cross flow, and past 45 degrees it is no inlet */
+    expect(foilcfd_set_inflow_yaw(sim, 0.1) == FOILCFD_ERR_INVALID_ARGUMENT,
+           "a yawed inflow on slip side walls is refused");
+    expect(foilcfd_set_inflow_yaw(sim, 1.0) == FOILCFD_ERR_INVALID_ARGUMENT, "a yaw past 45 degrees is refused");
+    CALL(sim, foilcfd_set_inflow_yaw(sim, 0.0));
     g[0] = 5.0; g[1] = 0.0;
     CALL(sim, foilcfd_set_inflow_speed(sim, 5.0));
     CALL(sim, foilcfd_set_ground(sim, 1, g));

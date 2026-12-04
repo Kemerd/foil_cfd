@@ -327,6 +327,9 @@ struct foilcfd_sim {
     std::vector<Body> bodies;
     bool groundOn = false;
     V3   groundW{0, 0, 0};
+    /// The inflow's yaw about the tunnel's up [rad] (foilcfd_set_inflow_yaw):
+    /// the inlet and the moving ground turn by it together. 0 = along +x.
+    double inflowYaw = 0.0;
 
     // ---- build state ----
     bool   built = false;
@@ -1418,6 +1421,19 @@ void addModelLoads(foilcfd_sim* sim) {
     }
 }
 
+/// @brief A tunnel-frame vector turned about the tunnel's up (+y) by the
+/// inflow's yaw, right-handed: (1, 0, 0) becomes (cos, 0, -sin). The ground
+/// turns with the inflow, so a body that yaws to its path sees the road come
+/// from the same side as the air (the frame of a car turning on its road).
+/// @param sim Simulation (its inflowYaw).
+/// @param t   Tunnel-frame vector.
+/// @return The turned vector; @p t itself at yaw 0.
+V3 yawed(const foilcfd_sim* sim, const V3& t) {
+    if (!sim || sim->inflowYaw == 0.0) return t;
+    const double c = std::cos(sim->inflowYaw), sn = std::sin(sim->inflowYaw);
+    return V3{t[0] * c + t[2] * sn, t[1], -t[0] * sn + t[2] * c};
+}
+
 /// @brief The whole build (see the file header for the order).
 void build(foilcfd_sim* sim) {
     const foilcfd_config& c = sim->cfg;
@@ -1440,7 +1456,15 @@ void build(foilcfd_sim* sim) {
             raise(FOILCFD_ERR_INVALID_ARGUMENT,
                   "the ground velocity must lie in the ground plane (no vertical part)");
         groundT[1] = 0.0;
+        // A yawed inflow turns the ground with it (yawed()).
+        groundT = yawed(sim, groundT);
     }
+    // A yawed inflow crosses the tunnel: its cross flow must leave through
+    // the side faces it reaches, which only periodic side walls let it do (a
+    // slip wall would stop the w the inlet gives and turn the flow by force).
+    if (sim->inflowYaw != 0.0 && c.side_walls != FOILCFD_SIDES_PERIODIC)
+        raise(FOILCFD_ERR_INVALID_ARGUMENT,
+              "a yawed inflow crosses the side walls: give the case periodic side walls");
 
     // ---- 2. reference speed and scaling ------------------------------------
     double uRef = std::max(norm(inflowW), c.reference_speed_ms > 0 ? c.reference_speed_ms : 0.0);
@@ -1653,6 +1677,8 @@ void build(foilcfd_sim* sim) {
     // the wall cell's own density, so a matched wall leaves a uniform flow
     // exactly uniform at any density.
     sim->solver->setWallNumerics(kOddTauMax, true);
+    // The inflow's yaw as it was set before the build (0: the plain inlet).
+    sim->solver->setInletYaw(static_cast<float>(sim->inflowYaw));
 
     // ---- motion table, moment points, wall-velocity field --------------------
     std::vector<lib::OwnerMotion> motions(lib::kLoadSlots);
@@ -2211,6 +2237,8 @@ FOILCFD_API foilcfd_status foilcfd_set_ground(foilcfd_sim* sim, std::int32_t ena
             if (std::fabs(t[1]) > 1e-6 * std::max(n, 1e-12) + 1e-12)
                 raise(FOILCFD_ERR_INVALID_ARGUMENT, "the ground velocity must lie in the ground plane (no vertical part)");
             t[1] = 0.0;
+            // The ground turns with a yawed inflow (yawed()).
+            t = yawed(sim, t);
             if (n > sim->uRef * (1.0 + 1e-9))
                 raise(FOILCFD_ERR_INVALID_ARGUMENT,
                       "the ground speed passes the reference speed the time step was built for");
@@ -2559,6 +2587,40 @@ FOILCFD_API foilcfd_status foilcfd_set_inflow_speed(foilcfd_sim* sim, double spe
         const float uLat = sim->sc.velocityToLattice(static_cast<float>(speed_ms));
         sim->solver->setInletSpeed(uLat);
         sim->sc.u_lat = uLat;
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_set_inflow_yaw(foilcfd_sim* sim, double yaw_rad) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        // The bound keeps the inlet an inlet and the outlet an outlet: past it
+        // the cross flow would reach the outlet face sideways (foilcfd.h).
+        const double lim = FOILCFD_MAX_INFLOW_YAW_DEG * 3.14159265358979323846 / 180.0;
+        if (!std::isfinite(yaw_rad) || std::fabs(yaw_rad) > lim * (1.0 + 1e-12))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "the inflow yaw must be a number within +-" + std::to_string(FOILCFD_MAX_INFLOW_YAW_DEG)
+                      + " degrees");
+        if (!sim->built) {
+            // Before the build the yaw is kept; the build checks the side
+            // walls and starts the inlet and the ground at it.
+            sim->inflowYaw = yaw_rad;
+            return;
+        }
+        if (yaw_rad != 0.0 && !sim->periodicZ)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT,
+                  "a yawed inflow crosses the side walls: build with periodic side walls");
+        sim->inflowYaw = yaw_rad;
+        sim->solver->setInletYaw(static_cast<float>(yaw_rad));
+        // The moving ground turns with the inflow: its built (unturned)
+        // velocity, turned by the new yaw, back into the motion table.
+        if (sim->groundOn) {
+            V3 t = mul(sim->R, sim->groundW);
+            t[1] = 0.0;
+            t = yawed(sim, t);
+            lib::OwnerMotion& m = sim->hMotion[lib::kMaxBodies];
+            for (int k = 0; k < 3; ++k) m.vel[k] = sim->sc.velocityToLattice(static_cast<float>(t[k]));
+            uploadMotion(sim);
+        }
     });
 }
 

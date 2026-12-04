@@ -239,6 +239,10 @@ struct StepParams {
                                    ///< see units.h kSmagorinskyCs); 0 disables
                                    ///< the eddy-viscosity term.
     float uInlet      = 0.08f;  ///< Inlet x-velocity in lattice units (u_lat).
+    /// Inlet z-velocity in lattice units: a yawed inflow (the inflow turned
+    /// about the tunnel's up, +y). 0, the default and the app's setting,
+    /// leaves the inlet exactly the plain (uInlet, 0, 0) Dirichlet.
+    float wInlet      = 0.0f;
     bool  writeMacro  = true;   ///< Store rho/u/v/w this step (only when rendering needs it).
     /// ISLBM startup-ramp multiplier on the per-cell viscosity (tau-1/2): the
     /// stretched-mesh tau lives in a per-cell field (StretchView::tauField), so

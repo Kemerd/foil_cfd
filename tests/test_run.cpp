@@ -31,6 +31,11 @@
  *      sample-weighted mean is the body's mean force; the flow frames have
  *      the layout docs/FIELD_FRAMES.md gives, the inflow speed upstream and
  *      NaN inside the cube.
+ *   7. Yawed inflow (motion.yaw_deg): a cube in a periodic tunnel whose
+ *      inflow turns to +20 degrees, and the same case turned to -20. The
+ *      history carries the table's yaw, the cube's side force points the
+ *      way the air goes (-z for a positive yaw: the air runs at
+ *      (cos, 0, -sin)), and the two runs mirror each other.
  *   6. Preview: a short case with a "preview" block. The result names the
  *      preview file, and the file holds the FLV1 stream docs/LIVE.md gives:
  *      a hello (kind 1, sequence 0) then one frame (kind 2) whose plane has
@@ -343,6 +348,8 @@ void testRefusals(const std::string& runner, const fs::path& dir) {
         {"history", R"("history": { "every_s": 0 },)", "history.every_s"},
         {"frames", R"("surface_loads": { "frame": 4 },)", "surface_loads"},
         {"field", R"("field_frames": { "every_s": 0.001, "downsample": 0 },)", "field_frames.downsample"},
+        {"yaw_walls", R"("motion": { "yaw_deg": [[0, 0], [0.01, 5]] },)", "periodic"},
+        {"yaw_range", R"("motion": { "yaw_deg": [[0, 0], [0.01, 60]] },)", "motion.yaw_deg[1]"},
     };
     for (const Bad& c : bad) {
         const std::string text = std::string(R"({ "foilcfd_case": 1, )") + c.extra
@@ -648,6 +655,72 @@ void testPreview(const std::string& runner, const fs::path& dir) {
     expect(bodies == 1 && o2 + 16 + len2 == b.size(), "one body, and the frame ends the file");
 }
 
+// ===========================================================================
+// 7. Yawed inflow
+// ===========================================================================
+void testYaw(const std::string& runner, const fs::path& dir) {
+    std::printf("Yawed inflow (motion.yaw_deg)\n");
+    writeUnitBox(dir / "box.stl");
+    // dt = 0.08 * 0.01 / 10 = 8e-5 s; 1600 steps = 0.128 s. The yaw turns
+    // from 0 to the angle over the first 0.032 s and holds; the loads are
+    // averaged over the last quarter. Periodic side walls let the cross
+    // flow through; the cube sits mid-tunnel.
+    auto caseText = [](double deg) {
+        char yaw[64];
+        std::snprintf(yaw, sizeof yaw, "%g", deg);
+        return std::string(R"({
+  "foilcfd_case": 1,
+  "domain": { "cells": [96, 32, 48], "cell_size_m": 0.01, "side_walls": "periodic" },
+  "air": { "kinematic_viscosity_m2s": 0.02 },
+  "inflow_ms": [10, 0, 0],
+  "motion": { "yaw_deg": [[0, 0], [0.032, )") + yaw + R"(]] },
+  "bodies": [ { "name": "cube", "stl": "box.stl", "scale": 0.08,
+                "translation_m": [0.3, 0.16, 0.24] } ],
+  "run": { "steps": 1600, "sample_every": 100, "average_last_fraction": 0.25 },
+  "lattice": { "speed": 0.08 },
+  "wall_model": false
+})";
+    };
+    double fz[2] = {NAN, NAN}, fx[2] = {NAN, NAN};
+    const double angle[2] = {20.0, -20.0};
+    for (int k = 0; k < 2; ++k) {
+        const std::string tag = k == 0 ? "yaw_pos" : "yaw_neg";
+        writeText(dir / (tag + ".json"), caseText(angle[k]));
+        const fs::path out = dir / (tag + "_result.json");
+        const int rc = runCase(runner, dir / (tag + ".json"), out);
+        expect(rc == 0, "the yawed case at " + std::to_string(static_cast<int>(angle[k])) + " degrees runs (exit "
+                            + std::to_string(rc) + ")");
+        const Value r = readResult(out);
+        // The history's yaw follows the table: angle * t / 0.032, then held.
+        const Value* hist = r.find("history");
+        bool yawOk = hist && hist->isArray() && hist->a.size() == 16;
+        if (yawOk) {
+            for (const Value& row : hist->a) {
+                const double t = numAt(row, {"time_s"});
+                const double want = t >= 0.032 ? angle[k] : angle[k] * t / 0.032;
+                yawOk = yawOk && std::fabs(numAt(row, {"yaw_deg"}) - want) < 1e-6;
+            }
+        }
+        expect(yawOk, "16 history rows carry the table's yaw");
+        const Value* bodies = r.find("bodies");
+        if (bodies && bodies->isArray() && !bodies->a.empty()) {
+            const Value* m = bodies->a[0].find("mean");
+            const Value* f = m ? m->find("force_n") : nullptr;
+            if (f && f->isArray() && f->a.size() == 3) {
+                fx[k] = f->a[0].n;
+                fz[k] = f->a[2].n;
+            }
+        }
+        std::printf("    yaw %+.0f deg: mean force x %.5f N, z %.5f N\n", angle[k], fx[k], fz[k]);
+    }
+    // The air runs at (cos, 0, -sin): a positive yaw pushes the cube to -z.
+    expect(fx[0] > 0.0 && fz[0] < -0.1 * fx[0], "+20 degrees: the side force points to -z, over a tenth of the drag");
+    expect(fz[1] > 0.1 * fx[1], "-20 degrees: the side force points to +z");
+    // Mirror images of one another (the cube and the tunnel are symmetric in z).
+    expect(std::fabs(fz[0] + fz[1]) < 0.05 * std::fabs(fz[0]) && std::fabs(fx[0] - fx[1]) < 0.05 * fx[0],
+           "the two yaws mirror each other (side force and drag within 5%)");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -670,6 +743,7 @@ int main(int argc, char** argv) {
     testBuildInfo(runner, dir);
     testFrames(runner, dir);
     testPreview(runner, dir);
+    testYaw(runner, dir);
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

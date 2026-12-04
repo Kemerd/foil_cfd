@@ -37,8 +37,8 @@
  * The case is the one foilcfd_run reads (the same parser, foilcfd_case.h);
  * its run, history, surface_loads and field_frames keys are accepted and
  * left unused, because a live run lasts until it is told to stop. Speed
- * tables (motion.speed_ms, a rotor's rpm table) play over simulated time
- * until a command sets that speed by hand. Every speed a command sets stays
+ * tables (motion.speed_ms, motion.yaw_deg, a rotor's rpm table) play over
+ * simulated time until a command sets that speed (or the yaw) by hand. Every speed a command sets stays
  * at or under the one the case built for (the time step was fixed by it).
  *
  * Threads. The solver thread owns the simulation: it steps in chunks sized
@@ -468,6 +468,8 @@ struct Options {
 struct Speeds {
     bool inflowManual = false;
     double inflow = 0.0;                 ///< Inflow in effect [m/s].
+    bool yawManual = false;              ///< A command set the inflow's yaw.
+    double yawDeg = 0.0;                 ///< Inflow yaw in effect [degrees].
     std::vector<bool> rotorManual;       ///< Per body: a command set its speed.
     std::vector<double> rotorOmega;      ///< Per body: the speed a command set [rad/s].
 };
@@ -502,6 +504,12 @@ void setInflow(RunState& rs, double v) {
 void applyTables(RunState& rs, double t) {
     const CaseSpec& cs = *rs.cs;
     if (cs.speedTable.on() && !rs.speeds.inflowManual) setInflow(rs, cs.speedTable.at(t));
+    if (cs.yawTable.on() && !rs.speeds.yawManual) {
+        // The yaw table holds radians (the parser converted the degrees).
+        const double y = cs.yawTable.at(t);
+        check(foilcfd_set_inflow_yaw(rs.sim, y), rs.sim, "inflow yaw");
+        rs.speeds.yawDeg = y * 180.0 / 3.14159265358979323846;
+    }
     for (std::size_t i = 0; i < cs.specs.size(); ++i) {
         const BodySpec& b = cs.specs[i];
         if (!b.rotor || b.model == kSpecDisk || rs.speeds.rotorManual[i]) continue;
@@ -568,6 +576,24 @@ void doCommand(RunState& rs, Outbox& out, const std::string& line) {
         setInflow(rs, v);
         rs.speeds.inflowManual = true;
         ack(note);
+    } else if (verb == "yaw" && w.size() == 2) {
+        // ---- yaw <deg>: the inflow turned about the tunnel's up (a body
+        //      yawing to its path); the ground turns with it. Clamped to the
+        //      library's bound; refused on side walls that are not periodic ----
+        double d = 0.0;
+        if (!parseNumber(w[1], d)) return refuse("yaw wants an angle in degrees");
+        if (!(rs.cs->inflowLen > 0.0)) return refuse("the case has no inflow direction (its inflow_ms is zero)");
+        if (rs.cs->cfg.side_walls != FOILCFD_SIDES_PERIODIC)
+            return refuse("a yawed inflow crosses the side walls: the case needs domain.side_walls \"periodic\"");
+        std::string note;
+        if (std::fabs(d) > FOILCFD_MAX_INFLOW_YAW_DEG) {
+            d = d < 0.0 ? -FOILCFD_MAX_INFLOW_YAW_DEG : FOILCFD_MAX_INFLOW_YAW_DEG;
+            note = "clamped to the " + shortNumber(FOILCFD_MAX_INFLOW_YAW_DEG) + " degrees an inflow may turn";
+        }
+        check(foilcfd_set_inflow_yaw(rs.sim, d * 3.14159265358979323846 / 180.0), rs.sim, "inflow yaw");
+        rs.speeds.yawDeg = d;
+        rs.speeds.yawManual = true;
+        ack(note);
     } else if (verb == "slice" && w.size() == 3) {
         // ---- slice <x|y|z> <m>: tunnel-frame coordinate of the plane ----
         if (w[1] != "x" && w[1] != "y" && w[1] != "z") return refuse("slice wants an axis x, y or z");
@@ -625,7 +651,7 @@ void doCommand(RunState& rs, Outbox& out, const std::string& line) {
         rs.stillDirty = true;
         ack();
     } else {
-        refuse("unknown command; the commands are pause, resume, rotor <i> rpm <x>, inflow <m/s>, "
+        refuse("unknown command; the commands are pause, resume, rotor <i> rpm <x>, inflow <m/s>, yaw <deg>, "
                "slice <x|y|z> <m>, quantity <speed|pressure|vorticity|q>, velocity <on|off>, shear <on|off>, "
                "volume <on [stride]|off>, fps <n>, pixels <n>, "
                "quit");

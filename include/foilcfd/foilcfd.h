@@ -760,6 +760,31 @@ FOILCFD_API foilcfd_status foilcfd_read_field(foilcfd_sim* sim,
  */
 FOILCFD_API foilcfd_status foilcfd_set_inflow_speed(foilcfd_sim* sim, double speed_ms);
 
+/** @brief Largest inflow yaw foilcfd_set_inflow_yaw takes [degrees]. Past it
+ *         the cross flow would meet the outlet face sideways and the inlet
+ *         would no longer be where the air comes in. */
+#define FOILCFD_MAX_INFLOW_YAW_DEG 45.0
+
+/**
+ * @brief Turn the inflow about the tunnel's up (+y) by @p yaw_rad,
+ *        right-handed (ABI 3, added with the motion.yaw_deg table): the
+ *        inlet then runs at speed (cos, 0, -sin) in the tunnel frame, and a
+ *        moving ground turns with it. A body that yaws to its path, seen
+ *        from the body: a car's sideslip in a turn, an aircraft's sideslip.
+ *        The air's speed is unchanged (foilcfd_set_inflow_speed sets it).
+ *        Callable before the build (the run starts at that yaw) or after
+ *        it. A yaw other than 0 needs periodic side walls
+ *        (FOILCFD_SIDES_PERIODIC): the cross flow leaves through the side it
+ *        reaches and comes back in through the other, which a slip wall
+ *        would stop. |yaw| at most FOILCFD_MAX_INFLOW_YAW_DEG; 0 is the
+ *        plain inlet bit for bit. What the yaw cannot carry: the air of a
+ *        body that turns is a rotating field in the body's frame (each point
+ *        meets the air at its own angle); the tunnel gives every point the
+ *        same angle, the one at the reference point the caller chose.
+ * @param yaw_rad The yaw [rad].
+ */
+FOILCFD_API foilcfd_status foilcfd_set_inflow_yaw(foilcfd_sim* sim, double yaw_rad);
+
 /*
  * foilcfd_set_ground may also be called after the build, to change the ground
  * velocity (enabled must stay as it was built; the speed must not pass the

@@ -30,7 +30,8 @@
  *              "kinematic_viscosity_m2s": 1.48e-5 },    (optional)
  *     "inflow_ms": [u, v, w],                           (optional, still air)
  *     "ground": { "velocity_ms": [u, v, w] },           (optional; present = on)
- *     "motion": { "speed_ms": [[t, v], ...] },          (optional, see below)
+ *     "motion": { "speed_ms": [[t, v], ...],            (optional, see below)
+ *                 "yaw_deg": [[t, deg], ...] },
  *     "bodies": [ { "name": "...", "stl": "path relative to the case file",
  *                   "scale": 0.001, "rotation_axis": [0,1,0],
  *                   "rotation_deg": 0, "translation_m": [x,y,z],
@@ -105,6 +106,14 @@
  *     (ground.velocity_ms is the ground's velocity when the speed is
  *     |inflow_ms|, so a ground equal to inflow_ms is the road under a car).
  *     Values 0 to 1000 m/s; the time step is built for the table's largest.
+ *   - motion.yaw_deg: the inflow turned about the tunnel's up (+y),
+ *     right-handed, so the air meets the body at the table's angle: a car's
+ *     sideslip as it turns, seen from the car (foilcfd_set_inflow_yaw). The
+ *     inlet runs at speed (cos, 0, -sin) and a moving ground turns with it.
+ *     Values within +-45 degrees (FOILCFD_MAX_INFLOW_YAW_DEG); needs a
+ *     non-zero inflow_ms and domain.side_walls "periodic" (the cross flow
+ *     leaves through one side and comes in through the other). Alone or with
+ *     speed_ms; history rows then carry "yaw_deg".
  *   - rotor.rpm / rotor.omega_rads may be a table instead of a number (a
  *     spin-up). Values within +-1e6 rpm; the rotor is built for the largest
  *     magnitude, and its sign may change.
@@ -346,6 +355,7 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
     const bool groundOn = spec.groundOn;
     const double* groundVel = spec.groundVel;
     const Table& speedTable = spec.speedTable;
+    const Table& yawTable = spec.yawTable;
     const double inflowLen = spec.inflowLen;
     const Value* run = spec.run;
     const Value* stepsV = spec.stepsV;
@@ -406,7 +416,7 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
 
     // ---- motion ------------------------------------------------------------------
     const std::size_t nb = specs.size();
-    const bool dynamic = speedTable.on() || std::any_of(specs.begin(), specs.end(), [](const BodySpec& b) {
+    const bool dynamic = speedTable.on() || yawTable.on() || std::any_of(specs.begin(), specs.end(), [](const BodySpec& b) {
         return b.angleTable.on() || b.omegaTable.t.size() > 1;
     });
     double groundUnit[3] = {0, 0, 0}; // ground velocity per m/s of speed
@@ -425,6 +435,9 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
                 check(foilcfd_set_ground(sim, 1, g), sim, "ground speed");
             }
         }
+        // The inflow's yaw at the chunk's middle, as the speed (the library
+        // turns a moving ground with it).
+        if (yawTable.on()) check(foilcfd_set_inflow_yaw(sim, yawTable.at(tm)), sim, "inflow yaw");
         for (std::size_t i = 0; i < nb; ++i) {
             const BodySpec& b = specs[i];
             if (b.angleTable.on()) {
@@ -599,6 +612,8 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
         row.set("step", Value::number(static_cast<double>(done)));
         row.set("time_s", Value::number(static_cast<double>(done) * dt));
         if (speedTable.on()) row.set("speed_ms", Value::number(speedTable.at(static_cast<double>(done) * dt)));
+        if (yawTable.on())
+            row.set("yaw_deg", Value::number(yawTable.at(static_cast<double>(done) * dt) * 180.0 / 3.14159265358979323846));
         Value rowBodies = Value::array();
         for (std::size_t i = 0; i < nb; ++i) {
             foilcfd_loads l{};

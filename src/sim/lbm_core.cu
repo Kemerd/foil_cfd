@@ -381,6 +381,7 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
                                     long long nxny, int nx,
                                     float tau0, float magicLambda,
                                     float smagPrefactor, float uInlet,
+                                    float wInlet,
                                     int writeMacro, WallSlipView slip,
                                     QLinkView qlink, StretchView stretch,
                                     float tauRampMul, float outletRho,
@@ -404,13 +405,15 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
             // Equilibrium Dirichlet at u_in (plan 4.2). Rewritten every step
             // so downstream pulls always see the prescribed inflow.
             float feq[kQ];
-            equilibrium19(1.0f, uInlet, 0.0f, 0.0f, feq);
+            // A yawed inflow (wInlet != 0) adds the cross component in the
+            // same equilibrium; wInlet = 0 is the plain inlet bit for bit.
+            equilibrium19(1.0f, uInlet, 0.0f, wInlet, feq);
 #pragma unroll
             for (int q = 0; q < kQ; ++q)
                 store_f(dst, static_cast<long long>(q) * ncellsPad + pcell, feq[q]);
             if (writeMacro) {
                 macroRho[cell] = 1.0f;
-                macroU[cell] = uInlet; macroV[cell] = 0.0f; macroW[cell] = 0.0f;
+                macroU[cell] = uInlet; macroV[cell] = 0.0f; macroW[cell] = wInlet;
             }
         } else if (myFlag == kFlagOutlet) {
             // Zero-gradient outlet: copy the upstream column's populations
@@ -1215,7 +1218,7 @@ cudaError_t launchStreamCollide(DeviceLatticeView src, DeviceLatticeView dst,
             <<<gridFor(ncells), kBlock, 0, stream>>>(
                 src.f, dst.f, src.flags, macroRho, macroU, macroV, macroW,
                 ncells, src.dims.paddedCellCount(), nxny, src.dims.nx,
-                params.tau, lambda, smagPre, params.uInlet,
+                params.tau, lambda, smagPre, params.uInlet, params.wInlet,
                 wantMacro ? 1 : 0, slip, qlink, stretch, params.tauRampMul,
                 params.outletRho, params.wallDensityLocal ? 1 : 0);
     };
