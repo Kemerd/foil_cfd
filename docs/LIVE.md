@@ -1,10 +1,11 @@
 # Live runs (`foilcfd_live`) and preview files (`foilcfd_run`, `preview`)
 
 `foilcfd_live` runs one case on the GPU until it is told to stop and streams
-what the flow is doing many times a second: a plane of speed, pressure or
-vorticity, the in-plane velocity for tracers, every body's loads, each
-rotor's thrust, torque and power, and the gauge pressure on every STL
-triangle. Commands come back as text lines: pause, a rotor's speed, the
+what the flow is doing many times a second: a plane of speed, pressure,
+vorticity or Q, the in-plane velocity for tracers, every body's loads, each
+rotor's thrust, torque and power, the gauge pressure on every STL triangle
+and, when asked, the whole flow downsampled into a volume (velocity, Q and
+|vorticity|) for a viewer that draws it in 3-D. Commands come back as text lines: pause, a rotor's speed, the
 inflow, the plane. A host (Nihil's Sandbox) paints the stream on the model
 while the air runs.
 
@@ -15,7 +16,9 @@ newest picture while the job runs.
 Both read frames from the C API: `foilcfd_read_slice` (in
 `include/foilcfd/foilcfd.h`) reduces one cell layer to a block-averaged
 binary16 picture on the device, so a 256 x 128 plane costs 64 KiB on the bus,
-not the megabytes of a velocity box read.
+not the megabytes of a velocity box read. `foilcfd_read_volume` does the
+same for the whole grid: block means of the velocity, the Q-criterion and
+|vorticity|, five binary16 planes (see "Volume").
 
 ## Command line
 
@@ -31,11 +34,12 @@ foilcfd_live --version | --build-info
 | `--fps <n>` | Frames per second to aim at, 1 to 60 (default 20). |
 | `--axis x\|y\|z` | The plane's normal, tunnel frame (default: the case's `preview` block, else `z`). |
 | `--position <m>` | The plane's tunnel-frame coordinate (default: the `preview` block's `position_m`, else through the first rotor's point, else the middle of the bodies' voxel boxes, else the middle of the grid). |
-| `--quantity speed\|pressure\|vorticity` | The plane's scalar (default: the `preview` block's, else `speed`). |
+| `--quantity speed\|pressure\|vorticity\|q` | The plane's scalar (default: the `preview` block's, else `speed`). |
 | `--max-pixels <n>` | Longest side of the plane in pixels, 32 to 1024 (default: the `preview` block's, else 256). |
 | `--no-surface` | Leave out the per-triangle pressure. |
 | `--no-velocity` | Leave out the two in-plane velocity planes (sent by default). |
 | `--shear` | Also send each triangle's wall shear after its pressure (off by default; see "Wall shear"). |
+| `--volume <stride>` | Also send the downsampled volume (see "Volume"), at most ten times a second. 0 picks the finest stride the budget allows; a finer stride is raised to it. Off by default. |
 | `--quiet` | No progress lines on stderr. |
 
 The case is the one `foilcfd_run` reads, through the same parser
@@ -131,8 +135,10 @@ One JSON object (UTF-8):
 | `reference_speed_ms` | the speed the lattice was scaled for; an `inflow` command is capped at it |
 | `density_kgm3` | the air's density |
 | `inflow_max_ms` | the case's inflow speed |
+| `q_rate_s` | the rate Q is normalised by, `reference_speed_ms / cell_m` [1/s]: the Q plane and the volume's Q plane are Q / q_rate_s^2 |
 | `bodies` | one object per body, in case order: `name`, `model` (`"stl"`, `"disk"` or `"line"`), `triangles` (pressure values each frame carries, 0 for none), `rotor`; a rotor adds `omega_max_rads`, `rpm_max` (the speed the case built for: a command cannot pass it), `axis`, `point_m` (world frame) and `speed_settable` (false for a disk) |
 | `slice` | the first plane: `axis` (`"x"`, `"y"` or `"z"`), `quantity`, `position_m` (tunnel frame), `max_pixels`, `velocity` (whether frames carry velocity planes), `shear` (whether bodies carry wall shear) |
+| `volume` | `on` (whether frames carry the volume) and `stride` (cells per block edge it is, or would be, sent at) |
 
 ### Frame (kind 2)
 
@@ -145,10 +151,10 @@ A 128-byte header:
 | 16 | f64 | solver steps per wall second (smoothed) |
 | 24 | f64 | frames written per wall second (smoothed) |
 | 32 | f64 | inflow speed in effect [m/s] |
-| 40 | u32 | flags: 1 paused (a still), 2 ramping (the startup ramp still scales the speeds), 4 preview, 8 velocity planes follow |
+| 40 | u32 | flags: 1 paused (a still), 2 ramping (the startup ramp still scales the speeds), 4 preview, 8 velocity planes follow, 16 the volume follows the bodies |
 | 44 | u32 | body count |
 | 48 | u32 | plane normal: 0 x, 1 y, 2 z (tunnel frame) |
-| 52 | u32 | plane quantity: 0 speed [m/s], 1 gauge pressure [Pa], 2 vorticity along the normal [1/s] |
+| 52 | u32 | plane quantity: 0 speed [m/s], 1 gauge pressure [Pa], 2 vorticity along the normal [1/s], 5 Q / q_rate_s^2 (dimensionless) |
 | 56 | u32 | n0, pixels along the first in-plane axis |
 | 60 | u32 | n1, pixels along the second in-plane axis |
 | 64 | f64 | the plane's coordinate along its normal, at the cell layer's centre [m] |
@@ -213,8 +219,88 @@ Then:
    before, so a reader that skips the shear block only when flag 4 is set
    reads both.
 
+4. **The volume** (flag 16 only), after the last body: see "Volume". A
+   frame without flag 16 ends with its last body record, exactly as frames
+   always have.
+
 The loads are the last step call's, so they move from frame to frame; a
 viewer that wants a steady figure averages them.
+
+### Q on the plane
+
+Quantity 5 (`quantity q`) is the Q-criterion of Hunt, Wray & Moin,
+Q = 0.5 (|Omega|^2 - |S|^2) = -0.5 sum_ij (du_i/dx_j)(du_j/dx_i), from the
+full 3-D velocity gradient at every fluid cell of the layer (central
+differences, one-sided next to a wall or the grid's edge; the neighbours
+along the plane's normal count too). Positive Q is a vortex core, negative
+is strain. Q is in 1/s^2 and easily passes binary16's 65504, so the plane
+carries Q / q_rate_s^2 with q_rate_s = `reference_speed_ms / cell_m` (the
+hello's `q_rate_s`): a dimensionless number of order 0.01 to 10 in a real
+flow. A fluid cell walled in along some axis has no gradient and is left out
+of its pixel's mean; a pixel with none left is NaN.
+
+### Volume
+
+With `volume on` (or `--volume`), a frame may carry the whole flow, block
+averaged on the device (`foilcfd_read_volume`), after its bodies. Block
+(i, j, k) covers cells [i s, (i+1) s) x [j s, (j+1) s) x [k s, (k+1) s) for
+the stride s; the block grid is floor(n / s) per axis and its centre is at
+`origin + (i + 0.5) * block_m` (tunnel frame). Only plain fluid cells count.
+The gradient behind Q and |vorticity| is taken at full resolution, cell by
+cell, before anything is averaged, so a vortex thinner than a block still
+shows in its block.
+
+A 64-byte header:
+
+| offset | type | field |
+|---|---|---|
+| 0 | u32 | nx, blocks along x |
+| 4 | u32 | ny |
+| 8 | u32 | nz |
+| 12 | u32 | stride, cells per block edge |
+| 16 | f64 | block edge [m] (cell edge times the stride) |
+| 24 | f64[3] | the grid's low corner, tunnel frame [m] |
+| 48 | f64 | q_rate_s [1/s] (as in the hello) |
+| 56 | u32 | planes, 5 |
+| 60 | u32 | 0 |
+
+then five planes of nx * ny * nz binary16, x fastest, then y, then z, each
+padded with zeros to a multiple of 8 bytes:
+
+| plane | value |
+|---|---|
+| 0 | mean velocity u [m/s], tunnel frame |
+| 1 | mean velocity v [m/s] |
+| 2 | mean velocity w [m/s] |
+| 3 | mean Q / q_rate_s^2 (see "Q on the plane") |
+| 4 | mean vorticity magnitude, the length of curl u [1/s] |
+
+A block with no fluid cell (inside a body) is the quiet NaN `0x7E00` in all
+five planes; a value past 65504 is infinity. A block whose fluid cells all
+lack a gradient (one cell in a crack) has its velocity and 0 for Q and
+|vorticity|.
+
+**Budget.** A volume holds at most 524,288 blocks (2^19: five planes of
+them are 5 MiB) and at most 96^3. `volume on` with no stride, or stride 0,
+picks the smallest stride that fits; a smaller stride asked for is raised to
+it and the `ack` says so; a stride is never more than 64 nor more than the
+grid's smallest dimension. The hello's `volume.stride` is the stride in
+effect.
+
+**Rate.** The volume rides at most one frame per 0.1 s of wall time; the
+frames between carry none (flag 16 clear), so a viewer keeps its last
+volume. A still (a paused frame) always carries it. Its capture time counts
+in the 15 % capture budget like any frame's, so a volume that is dear to read
+thins the frames out by itself. The progress line on stderr gives the
+stride, the time of a frame with the volume and the bytes with and without
+it.
+
+Preview files (`foilcfd_run`'s `preview` block) never carry a volume.
+
+**Older readers.** The volume comes after everything a reader of the
+earlier layout knows and only behind flag 16, which only a viewer that sent
+`volume on` (or started the tool with `--volume`) ever sees. A frame without
+it is byte for byte the layout above.
 
 ### Event (kind 3)
 
@@ -241,9 +327,11 @@ One per line, words separated by spaces. Each is answered by an event.
 | `rotor <i> rpm <x>` / `rotor <i> omega <x>` | Set body i's rotor speed. Capped at the speed the case built for (the time step was fixed by it), with the sign kept; refused for a disk (its loading is one operating point) and for a body that is not a rotor. The rotor's table stops playing. |
 | `inflow <m/s>` | Set the inflow speed along the case's inflow direction (a moving ground follows in proportion). Capped at the reference speed; refused when the case has no inflow direction. The speed table stops playing. |
 | `slice <x\|y\|z> <m>` | Move the plane: its normal and its tunnel-frame coordinate (clamped into the grid). |
-| `quantity <speed\|pressure\|vorticity>` | The plane's scalar. |
+| `quantity <speed\|pressure\|vorticity\|q>` | The plane's scalar (`q`: see "Q on the plane"). |
 | `velocity <on\|off>` | Send the velocity planes or not. |
 | `shear <on\|off>` | Send each triangle's wall shear after its pressure or not (flag 4 on the body records). |
+| `volume on [stride]` | Send the downsampled volume (flag 16) from now on, at most every 0.1 s. No stride, or 0: the finest the budget allows; a finer one is raised to it and the `ack` names the stride in effect. |
+| `volume off` | Stop sending the volume. |
 | `fps <n>` | Frames per second to aim at, 1 to 60. |
 | `pixels <n>` | Longest side of the plane, 32 to 1024. |
 | `quit` | Stop: exit 0. |
