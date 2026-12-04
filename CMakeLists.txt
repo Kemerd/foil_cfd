@@ -274,10 +274,16 @@ if(FOILCFD_BUILD_LIBRARY)
     target_include_directories(test_live_volume PRIVATE src/tools)
     target_link_libraries(test_live_volume PRIVATE foilcfd_lib)
 
+    # The live tool's pace account (tests/test_live_pace.cpp, docs/LIVE.md
+    # "Pace"): simulated time earned against real time. CPU only.
+    add_executable(test_live_pace tests/test_live_pace.cpp)
+    target_include_directories(test_live_pace PRIVATE src/tools)
+    target_link_libraries(test_live_pace PRIVATE foilcfd_lib)
+
     # One output folder for all of them, per configuration, so the runner and
     # the test find the library beside them on Windows (no PATH games) and
     # through $ORIGIN on Linux. The app's own output location is untouched.
-    foreach(t foilcfd_lib foilcfd_run foilcfd_live test_capi test_rotor_models test_bitident test_run test_live_shear test_live_volume)
+    foreach(t foilcfd_lib foilcfd_run foilcfd_live test_capi test_rotor_models test_bitident test_run test_live_shear test_live_volume test_live_pace)
         set_target_properties(${t} PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
@@ -321,4 +327,6 @@ if(FOILCFD_BUILD_LIBRARY)
     set_tests_properties(test_live_shear PROPERTIES LABELS "gpu" TIMEOUT 600)
     add_test(NAME test_live_volume COMMAND test_live_volume ${CMAKE_BINARY_DIR}/test_live_volume_work)
     set_tests_properties(test_live_volume PROPERTIES LABELS "gpu" TIMEOUT 600)
+    add_test(NAME test_live_pace COMMAND test_live_pace)
+    set_tests_properties(test_live_pace PROPERTIES TIMEOUT 60)
 endif()

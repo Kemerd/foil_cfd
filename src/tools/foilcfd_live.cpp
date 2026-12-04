@@ -5,7 +5,7 @@
  *        a plane of speed, pressure or vorticity, every body's loads, the
  *        rotors' thrust, torque and power, and the pressure on every
  *        triangle. Commands come back as text lines (pause, a rotor's rpm,
- *        the inflow, the plane). docs/LIVE.md is the contract.
+ *        the inflow, the plane, the pace). docs/LIVE.md is the contract.
  *
  * FoilCFD - PolyForm Noncommercial 1.0.0 - see LICENSE
  *
@@ -113,6 +113,15 @@ constexpr std::size_t kMaxControl = 256;
 /// Share of wall time frame capture may take before frames thin out.
 constexpr double kCaptureShare = 0.15;
 
+/// Slowest and fastest pace a `pace` command takes [simulated s per real s].
+constexpr double kPaceMin = 1e-6;
+constexpr double kPaceMax = 1e3;
+/// Simulated time a paced run may still owe after a stall, in real seconds of
+/// its pace: a run held up (a busy card, a slow viewer) never bursts ahead.
+constexpr double kPaceCatchUpS = 0.25;
+/// Longest a paced run waits for its next step before it looks at its
+/// commands again [s].
+constexpr double kPaceWaitS = 0.02;
 /// Longest solver chunk [s]: commands wait at most about this long.
 constexpr double kMaxChunkS = 0.05;
 
@@ -486,6 +495,11 @@ struct RunState {
     bool quit = false;
     bool stillDirty = false;  ///< Paused, and the plane changed: send a still.
     double fps = 20.0;
+    /// Simulated seconds per real second the solver is held to; 0 runs as
+    /// fast as the card goes (the start of every run).
+    double pace = 0.0;
+    /// The pace changed (or the run resumed): the loop starts its budget over.
+    bool paceReset = true;
 };
 
 /// @brief Set the inflow (and a moving ground with it) to @p v [m/s].
@@ -539,7 +553,28 @@ void doCommand(RunState& rs, Outbox& out, const std::string& line) {
         postControl(out, kKindEvent, eventJson("paused", line));
     } else if (verb == "resume" && w.size() == 1) {
         rs.paused = false;
+        rs.paceReset = true;
         postControl(out, kKindEvent, eventJson("resumed", line));
+    } else if (verb == "pace" && w.size() == 2) {
+        // ---- pace <max | sim s per real s>: hold the solver to a simulated
+        //      rate (slow motion), or let it run as fast as the card goes.
+        //      Frames keep their rate either way ----
+        if (w[1] == "max") {
+            rs.pace = 0.0;
+            rs.paceReset = true;
+            return ack();
+        }
+        double x = 0.0;
+        if (!parseNumber(w[1], x) || !(x > 0.0) || !std::isfinite(x))
+            return refuse("pace wants max, or simulated seconds per real second above 0");
+        std::string note;
+        if (x < kPaceMin || x > kPaceMax) {
+            x = std::clamp(x, kPaceMin, kPaceMax);
+            note = "clamped to " + shortNumber(x) + " simulated seconds per real second";
+        }
+        rs.pace = x;
+        rs.paceReset = true;
+        ack(note);
     } else if (verb == "rotor" && w.size() == 4 && (w[2] == "rpm" || w[2] == "omega")) {
         // ---- rotor <i> rpm <x>: a body index, then a speed under the build's ----
         double idx = -1.0, val = 0.0;
@@ -653,7 +688,7 @@ void doCommand(RunState& rs, Outbox& out, const std::string& line) {
     } else {
         refuse("unknown command; the commands are pause, resume, rotor <i> rpm <x>, inflow <m/s>, yaw <deg>, "
                "slice <x|y|z> <m>, quantity <speed|pressure|vorticity|q>, velocity <on|off>, shear <on|off>, "
-               "volume <on [stride]|off>, fps <n>, pixels <n>, "
+               "volume <on [stride]|off>, pace <max|x>, fps <n>, pixels <n>, "
                "quit");
     }
 }
@@ -805,10 +840,17 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
     double nextFrame = nowS();
     double lastLog = nowS();
     std::int64_t chunk = 4;        // grows from the measured rate
+    // ---- the pace's account: simulated seconds earned at rs.pace and not yet
+    //      stepped (live_frames.h PaceClock) ----
+    foilcfd::live::PaceClock pace;
+    pace.reset(nowS());
     applyTables(rs, 0.0);
     auto capture = [&](bool still) {
         const double c0 = nowS();
-        st.stepsPerS = stepsPerS;
+        // ---- a paced run reports the steps it is held to, not the card's
+        //      throughput (the viewer's "x real time" reads this) ----
+        st.stepsPerS = rs.pace > 0.0 && rs.info.time_step_s > 0.0 ? std::min(stepsPerS, rs.pace / rs.info.time_step_s)
+                                                                    : stepsPerS;
         st.framesPerS = out.framesPerS.load();
         st.inflowMs = rs.speeds.inflow;
         st.flags = still ? kFlagPaused : 0u;
@@ -862,6 +904,7 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
                 capture(true);
                 rs.stillDirty = false;
             }
+            rs.paceReset = true;
             continue;
         }
         rs.stillDirty = false;
@@ -870,10 +913,38 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
         const double interval = std::max(congestion / rs.fps, captureS / kCaptureShare);
         const double target = std::min(interval, kMaxChunkS);
         if (stepsPerS > 0.0) chunk = std::clamp<std::int64_t>(std::llround(stepsPerS * target), 1, 200000);
+        const double dtS = rs.info.time_step_s;
+
+        // ---- the pace: the steps this much real time has earned. None yet:
+        //      wait for the next one (or the next frame, which still goes out
+        //      on time with the same state, so slow motion stays smooth), with
+        //      the commands looked at every kPaceWaitS ----
+        if (rs.pace > 0.0 && dtS > 0.0) {
+            const double pNow = nowS();
+            if (rs.paceReset) {
+                pace.reset(pNow);
+                rs.paceReset = false;
+            }
+            const std::int64_t earned = pace.earn(pNow, rs.pace, dtS, kPaceCatchUpS);
+            if (earned < 1) {
+                if (pNow >= nextFrame) {
+                    capture(false);
+                    nextFrame += std::max(congestion / rs.fps, captureS / kCaptureShare);
+                    if (nextFrame < pNow) nextFrame = pNow;
+                }
+                const double wait = std::clamp(std::min(pace.untilStep(rs.pace, dtS), nextFrame - pNow), 0.0, kPaceWaitS);
+                std::unique_lock<std::mutex> lk(in.m);
+                if (in.lines.empty() && !in.ended) in.cv.wait_for(lk, std::chrono::duration<double>(wait));
+                continue;
+            }
+            chunk = std::min(chunk, earned);
+            pace.spend(chunk, dtS);
+        } else {
+            rs.paceReset = true;
+        }
         foilcfd_info pre{};
         pre.struct_size = sizeof(pre);
         check(foilcfd_get_info(sim, &pre), sim, "info");
-        const double dtS = rs.info.time_step_s;
         applyTables(rs, (static_cast<double>(pre.steps) + 0.5 * static_cast<double>(chunk)) * dtS);
         const double t0 = nowS();
         const foilcfd_status s = foilcfd_step(sim, chunk);
