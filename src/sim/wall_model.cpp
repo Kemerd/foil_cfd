@@ -55,7 +55,8 @@ struct SlabResult {
 void scanSlab(const GridDims& dims,
               const std::vector<std::uint8_t>& activeFlags,
               const std::vector<std::uint8_t>& cleanFlags,
-              int sampleCells, int z0, int z1, SlabResult& out) {
+              int sampleCells, bool excludeGaps, int z0, int z1,
+              SlabResult& out) {
     const std::uint8_t kFluid = static_cast<std::uint8_t>(CellFlag::Fluid);
     const std::uint8_t kSolid = static_cast<std::uint8_t>(CellFlag::Solid);
 
@@ -84,6 +85,22 @@ void scanSlab(const GridDims& dims,
                     }
                 }
                 if (mask == 0) continue; // interior fluid: not a wall cell
+                // A one-cell gap: walls on BOTH sides of an axis (pull links
+                // +e and -e both solid; q = 1/2, 3/4, 5/6 are the axis
+                // pairs). There is no outer flow between the two walls to
+                // sample, the cell's one slip would be imposed on the links
+                // of both walls at once (the wrong wall gets a velocity, and
+                // where its links are not symmetric about it the Ladd term
+                // becomes a mass source), and a log layer cannot live in one
+                // cell anyway. Plain bounce-back, like a degenerate normal
+                // (the headless library; the app's list keeps them).
+                const bool gapX = (mask & (1u << 1)) && (mask & (1u << 2));
+                const bool gapY = (mask & (1u << 3)) && (mask & (1u << 4));
+                const bool gapZ = (mask & (1u << 5)) && (mask & (1u << 6));
+                if (excludeGaps && (gapX || gapY || gapZ)) {
+                    ++out.stats.degenerate;
+                    continue;
+                }
                 if (touchesVGOnly) {
                     // Wall-function assumptions are meaningless beside a vane
                     // 1-2 cells thick; the whole cell keeps plain bounce-back.
@@ -169,7 +186,8 @@ void scanSlab(const GridDims& dims,
 WallCellList buildWallCellList(const GridDims& dims,
                                const std::vector<std::uint8_t>& activeFlags,
                                const std::vector<std::uint8_t>& cleanFlags,
-                               int sampleCells, WallListStats* stats) {
+                               int sampleCells, WallListStats* stats,
+                               bool excludeGaps) {
     WallCellList merged;
     WallListStats tally;
     if (dims.cellCount() <= 0
@@ -195,7 +213,8 @@ WallCellList buildWallCellList(const GridDims& dims,
             const int z1 = static_cast<int>(
                 static_cast<long long>(dims.nz) * (s + 1) / slabCount);
             pool.emplace_back(scanSlab, std::cref(dims), std::cref(activeFlags),
-                              std::cref(cleanFlags), sampleCells, z0, z1,
+                              std::cref(cleanFlags), sampleCells, excludeGaps,
+                              z0, z1,
                               std::ref(results[static_cast<std::size_t>(s)]));
         }
         for (auto& t : pool) t.join();

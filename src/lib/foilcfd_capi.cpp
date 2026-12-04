@@ -349,6 +349,7 @@ struct foilcfd_sim {
     std::uint8_t*  dOwner = nullptr;     ///< Current owner bytes.
     std::uint8_t*  dBaseFlags = nullptr; ///< Boundaries + ground + static bodies.
     std::uint8_t*  dBaseOwner = nullptr;
+    /// Walls' own velocity on their solid cells, zero elsewhere (WallSlipView).
     std::uint16_t* dUw[3] = {nullptr, nullptr, nullptr};
     lib::OwnerMotion* dMotion = nullptr;
     float*  dRefs  = nullptr;
@@ -366,7 +367,7 @@ struct foilcfd_sim {
 
     // ---- wall model (FOILCFD_WALLS_MODELLED) ----
     bool wallModel = false;              ///< Config asked for it.
-    std::uint16_t* dUt[3] = {nullptr, nullptr, nullptr}; ///< Wall + slip, what the step reads.
+    std::uint16_t* dUt[3] = {nullptr, nullptr, nullptr}; ///< Own velocity (solid) + slip (fluid), what the step reads.
     WallList wm;                         ///< The modelled wall cells.
     float latticeRef = 0.0f;             ///< Lattice speed of U_ref (cutoff scale).
     std::int64_t sinceWallModel = kWallModelEvery; ///< Steps since the last update (due at once).
@@ -934,7 +935,8 @@ void wallRebuildRegion(foilcfd_sim* sim) {
 }
 
 /// @brief One wall-model update on the current populations: u_tau and the
-/// slip of every listed cell, written as wall + slip into dUt.
+/// slip of every listed cell, written into dUt's fluid cells (dUt's solid
+/// cells keep the walls' own velocities, WallSlipView).
 void wallUpdate(foilcfd_sim* sim) {
     sim->sinceWallModel = 0;
     if (!sim->wallModel || sim->wm.count <= 0) return;
@@ -1675,8 +1677,12 @@ void build(foilcfd_sim* sim) {
     // TRT odd relaxation time capped, so near tau 1/2 the odd modes a moving
     // wall writes are damped instead of left to ring, and Ladd's term with
     // the wall cell's own density, so a matched wall leaves a uniform flow
-    // exactly uniform at any density.
-    sim->solver->setWallNumerics(kOddTauMax, true);
+    // exactly uniform at any density, and one-cell gaps (a chassis one cell
+    // above its road) kept on plain bounce-back with their wall-normal
+    // momentum pinned to their walls' mean (StepParams::gapWalls), and the
+    // wall model's slip moving momentum, never mass, in corners and at edges
+    // (StepParams::slipMassNeutral).
+    sim->solver->setWallNumerics(kOddTauMax, true, true, true);
     // The inflow's yaw as it was set before the build (0: the plain inlet).
     sim->solver->setInletYaw(static_cast<float>(sim->inflowYaw));
 
@@ -1720,8 +1726,9 @@ void build(foilcfd_sim* sim) {
         cudaCheck(cudaMemsetAsync(p, 0, ncz * sizeof(std::uint16_t), sim->stream), "wall velocity clear");
     }
     if (sim->wallModel) {
-        // The wall model: the step reads wall + slip from dUt on every wall,
-        // still or moving; dUw keeps the walls' own velocity as the base.
+        // The wall model: the step reads dUt, the walls' own velocity on
+        // their solid cells plus the slip on the fluid wall cells (a link
+        // adds the two); dUw keeps the own velocities alone as the base.
         for (auto& p : sim->dUt) {
             devAlloc(&p, ncz, "wall slip field");
             cudaCheck(cudaMemsetAsync(p, 0, ncz * sizeof(std::uint16_t), sim->stream), "wall slip clear");
@@ -2319,9 +2326,10 @@ FOILCFD_API foilcfd_status foilcfd_step(foilcfd_sim* sim, std::int64_t steps) {
                                                   sim->stream),
                           "wall velocity");
                 if (sim->wallModel) {
-                    // Every cell starts from the wall's own velocity (cells
-                    // that left the list lose their old slip); the update
-                    // below puts the slip back on the listed ones at once.
+                    // The solid cells take the walls' new own velocity and
+                    // the fluid cells lose their old slip (dUw holds zero
+                    // there); the update below puts the slip back on the
+                    // listed cells at once.
                     for (int c = 0; c < 3; ++c)
                         cudaCheck(cudaMemcpyAsync(sim->dUt[c], sim->dUw[c],
                                                   static_cast<std::size_t>(sim->dims.cellCount())

@@ -95,10 +95,13 @@ cudaError_t launchStampOwner(const std::uint8_t* sub, CellBox box,
                              GridDims dims, std::uint8_t owner,
                              cudaStream_t stream);
 
-/// @brief Build the prescribed wall-velocity field: for every fluid cell, the
-/// mean over its solid links of the owning wall's velocity at the link
-/// midpoint (cell centre + c_q / 2), times @p rampFactor, stored as IEEE half
-/// bits in uw[3]. Non-fluid and wall-free cells get zero.
+/// @brief Build the prescribed wall-velocity field (WallSlipView's layout,
+/// lbm_core.cuh): for every SOLID cell of an owner, that owner's rigid
+/// velocity at the mean of the cell's wetted link midpoints (cell centre +
+/// c_q / 2 over the links to plain fluid), times @p rampFactor, stored as
+/// IEEE half bits in uw[3]. Each bounce-back link then reads the velocity of
+/// the wall it touches; fluid cells, boundary markers and unowned solids get
+/// zero (a fluid cell's entry is the wall model's slip, written elsewhere).
 /// @param flags    Full unpadded flag field (device).
 /// @param ownerMap Full owner field (device).
 /// @param motions  Device table, kLoadSlots entries (slot = owner - 1, ground
@@ -115,7 +118,8 @@ cudaError_t launchWallVelocity(const std::uint8_t* flags,
 /// on the post-collision buffer: for each fluid cell and each link q whose
 /// neighbour x + c_q is solid,
 ///   dP = c_q (2 f_q - k) - u_w k,   k = 6 w_q (c_q . u_w),
-/// where u_w is the cell's prescribed wall velocity; force and moment about
+/// where u_w is the LINK's prescribed wall velocity (the own velocity of the
+/// solid cell x + c_q, WallSlipView's layout); force and moment about
 /// the slot's reference point (arm to the link midpoint) are accumulated per
 /// owner into @p out (kLoadSlots * kLoadStride doubles, zeroed here).
 /// With the wall model on, the step bounced against u_t = u_w + slip; k is
@@ -126,9 +130,12 @@ cudaError_t launchWallVelocity(const std::uint8_t* flags,
 /// (LBMSolver::setWallNumerics).
 /// @param lattice  Post-collision view (padded f and flags, LBMSolver).
 /// @param ownerMap Full unpadded owner field (device).
-/// @param uw*      Wall velocity half fields (may be null = static walls).
-/// @param ut*      Total (wall + modelled slip) half fields the step read;
-///                 null = the same as uw* (no wall model).
+/// @param uw*      Wall velocity half fields (may be null = static walls):
+///                 the own velocity on the solid cells, zero on fluid ones.
+/// @param ut*      The field the step read with the wall model on: the own
+///                 velocity on the solid cells and the slip on the fluid
+///                 ones, so a link's total is ut[solid] + ut[fluid]; null =
+///                 the same as uw* (no wall model).
 /// @param refs     Device table, kLoadSlots * 3 floats: moment points [cells].
 cudaError_t launchBodyLoads(DeviceLatticeView lattice,
                             const std::uint8_t* ownerMap,

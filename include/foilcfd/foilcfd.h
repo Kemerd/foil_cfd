@@ -56,7 +56,11 @@
  *  (zero-gradient copy of the column upstream, its density held at the
  *  reference, so the interior has a pressure reference and the inlet
  *  delivers its full speed; a bare zero-gradient outlet lets the density
- *  drift with the startup wave). y = ny-1: free-slip ceiling. y = 0:
+ *  drift with the startup wave). Air coming back IN through the outlet (a
+ *  run whose inflow stops) keeps its tangential velocity but gets no normal
+ *  speed: a zero-gradient copy knows nothing of what flows in, and with the
+ *  wall model on, a lap ending at rest ran the floor's cells by the outlet
+ *  up to the velocity limiter. y = ny-1: free-slip ceiling. y = 0:
  *  free-slip floor, or the ground when foilcfd_set_ground is on. z faces: free-slip side walls
  *  (default) or periodic (FOILCFD_SIDES_PERIODIC). Bodies are solid cells
  *  with half-way bounce-back walls; the startup ramp of the app is kept (the
@@ -132,6 +136,21 @@
  *     empty tunnel swings between 7.4 and 11.2 m/s at a 10 m/s inflow. With
  *     the cap it holds 9.8 to 9.95 m/s. Ladd's term uses the wall cell's own
  *     density, so a matched wall leaves a uniform flow exactly uniform.
+ *   - One-cell gaps (a cell with walls on both sides of an axis, a chassis
+ *     one cell above its road): their odd moments relax with the magic
+ *     3/16, which alone puts a bounce-back wall on the half-way plane (at
+ *     the cap the gap was all but closed to the air the road drags in: a
+ *     0.24 m plate one 8 mm cell over a running ground lifted with 11 times
+ *     q times its area; now 0.09); their momentum across the gap is the
+ *     walls' mean (a step-to-step reversal no collision damps, which a
+ *     moving wall pumped to the velocity limiter); and the wall model leaves
+ *     them on plain bounce-back (no log layer fits in one cell).
+ *   - The wall model's slip adds no mass. One slip for every solid link of
+ *     a cell adds 6 sum w_q (c_q . u_slip) of mass a step wherever those
+ *     links are not symmetric about it (corners, grooves, edges); the rest
+ *     population takes it back. A post with an overhang on a plate over a
+ *     running road, 8 mm cells in real air, ran to the velocity limiter at
+ *     step 20679 from that source; it now runs to the end.
  *   - Loads averaged over two steps. Near tau 1/2 the even moments barely
  *     relax, so a moving wall's momentum exchange alternates step to step
  *     with nearly equal and opposite parts (a floor running with real air:
@@ -141,24 +160,26 @@
  *     mean.
  *  Measured with this library (test_capi), wall model on, 10 m/s:
  *   - Real air (nu 1.5e-5), dx 1 mm, tau 0.5005, a 96 x 32 x 24 tunnel: a
- *     floor at rest 0.0079 N, the same floor running with the flow
- *     -0.0004 N (5 %); plain bounce-back 0.0051 N and 0.0004 N. The air over
+ *     floor at rest 0.0064 N, the same floor running with the flow
+ *     0.0004 N (7 %); plain bounce-back 0.0052 N and 0.0004 N. The air over
  *     the moving floor stays within 10 % of the inflow (the empty tunnel's
  *     own spread is 2 %). Most of the floor-at-rest figure is not friction:
  *     the inlet column at y = 0 stays fluid, so the floor's first cell has
  *     an upstream face the inflow bounces off, about 0.004 N whatever the
  *     floor's length. The friction is the drag a floor of twice the length
- *     adds: 0.0011 N with the wall model and 0.0008 N on bounce-back for
+ *     adds: 0.0012 N with the wall model and 0.0008 N on bounce-back for
  *     the stretch from 95 to 191 mm, where a laminar (Blasius) plate
  *     carries 0.0003 N and a turbulent (1/7-power) one 0.0009 N.
  *   - A sharp cube of 12 cells in real air (Re 80000 asked; the clamp gives
  *     an effective Re of 5760 to the grid, the LES the rest), 6.25 %
- *     blockage: Cd 0.98, scatter 0.3 %. A cube in free stream has about
- *     1.05; separation at its edges sets that, not the boundary layer.
+ *     blockage: Cd 1.29, scatter 4 % (0.98 while the slip's mass at the
+ *     cube's edges went unchecked). A cube in free stream has about 1.05,
+ *     which the blockage raises; separation at its edges sets that, not the
+ *     boundary layer.
  *   - tau 0.524 (nu 1e-2, dx 10 mm): floor at rest 1.02 N, running with
  *     the flow -0.010 N.
- *   - tau 0.55 (nu 2e-2, dx 10 mm): floor 1.57 N against -0.020 N; the
- *     resolved cube at Re 60 Cd 2.15 (the cap moves resolved results a few
+ *   - tau 0.55 (nu 2e-2, dx 10 mm): floor 1.59 N against -0.020 N; the
+ *     resolved cube at Re 60 Cd 2.08 (the cap moves resolved results a few
  *     per cent: 2.09 and 1.42 N with the magic Lambda).
  *  What stays qualitative at the tau floor: skin friction on a surface at
  *  rest lands in the band between laminar and turbulent flat-plate theory
@@ -222,10 +243,14 @@
  *     with 20+ cells for numbers you want to trust. A blade (or a motor
  *     bell) thinner than a cell is kept as a wall by the surface pass but
  *     drawn one to two cells thick ("Geometry").
- *   - The wall velocity is stored per FLUID cell, not per link: a cell
- *     touching several walls carries the mean of their velocities at its
- *     link midpoints (a wheel's contact patch with the road, a blade root at
- *     a static hub). Within a cell of such corners the slip is smeared.
+ *   - The wall velocity is stored per SOLID cell, at the mean of that
+ *     cell's wetted link midpoints, so every link of a fluid cell takes the
+ *     velocity of the wall it touches: a cell between a still body and a
+ *     moving ground (a chassis one cell above its road, a blade root at a
+ *     static hub, a wheel's contact patch) keeps each wall at its own speed.
+ *     Within one solid cell a rotating wall's speed is that of the cell's
+ *     wetted surface, not of each link midpoint (a difference of at most
+ *     half a cell times the spin).
  *   - Between re-voxelizations the solid mask is frozen while u_w keeps the
  *     rigid-rotation field, so the mask lags the true blade by up to half a
  *     cell at the tip.

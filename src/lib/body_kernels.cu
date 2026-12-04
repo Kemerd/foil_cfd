@@ -81,39 +81,51 @@ __device__ __forceinline__ float halfAt(const std::uint16_t* p, long long i) {
     return p ? __half2float(__ushort_as_half(p[i])) : 0.0f;
 }
 
-/// @brief One fluid cell's wall velocities as the step used them.
+/// @brief One wall link's velocities as the step used them.
 struct CellWall {
     float ux = 0.0f, uy = 0.0f, uz = 0.0f; ///< The wall's own velocity.
     float tx = 0.0f, ty = 0.0f, tz = 0.0f; ///< rho_w * (wall + modelled slip).
 };
 
-/// @brief The wall's own velocity at @p cell and the total its Ladd term
-/// read. The total equals the own velocity unless the wall model added its
-/// slip (it then carries the modelled shear), and is scaled by the cell's
-/// own density, the sum of this buffer's populations at the cell, exactly
-/// what the next pull multiplies by (LBMSolver::setWallNumerics).
-__device__ __forceinline__ CellWall cellWall(const FPop* __restrict__ f,
+/**
+ * @brief The velocities of ONE wall link, from fluid cell @p cell to the
+ *        solid cell @p n, exactly as the stream-collide read them.
+ *
+ * The field layout is WallSlipView's (lbm_core.cuh): a solid cell carries
+ * its wall's own velocity, a fluid cell the wall model's slip. So the link's
+ * own velocity is uw[n], and the total its Ladd term used is ut[n] + ut[cell]
+ * when the wall model keeps its own field (ut: own on the solid cells, slip
+ * on the fluid ones), else the own velocity alone. The total is scaled by
+ * the cell's own density, the sum of this buffer's populations at the cell,
+ * exactly what the next pull multiplies by (LBMSolver::setWallNumerics);
+ * @p rwCache holds that sum once a link of the cell needed it (< 0: not yet).
+ * @param n Unpadded index of the solid cell the link bounces off.
+ */
+__device__ __forceinline__ CellWall linkWall(const FPop* __restrict__ f,
                                              long long ncellsPad, long long pc,
-                                             long long cell,
+                                             long long cell, long long n,
                                              const std::uint16_t* uwx,
                                              const std::uint16_t* uwy,
                                              const std::uint16_t* uwz,
                                              const std::uint16_t* utx,
                                              const std::uint16_t* uty,
-                                             const std::uint16_t* utz) {
+                                             const std::uint16_t* utz,
+                                             float& rwCache) {
     CellWall w;
-    w.ux = halfAt(uwx, cell); w.uy = halfAt(uwy, cell); w.uz = halfAt(uwz, cell);
+    w.ux = halfAt(uwx, n); w.uy = halfAt(uwy, n); w.uz = halfAt(uwz, n);
     const bool split = utx && uty && utz;
-    w.tx = split ? halfAt(utx, cell) : w.ux;
-    w.ty = split ? halfAt(uty, cell) : w.uy;
-    w.tz = split ? halfAt(utz, cell) : w.uz;
-    // Read only where a wall velocity exists (most wall cells sit still).
+    w.tx = split ? halfAt(utx, n) + halfAt(utx, cell) : w.ux;
+    w.ty = split ? halfAt(uty, n) + halfAt(uty, cell) : w.uy;
+    w.tz = split ? halfAt(utz, n) + halfAt(utz, cell) : w.uz;
+    // Read only where a wall velocity exists (most wall links sit still).
     if (w.tx != 0.0f || w.ty != 0.0f || w.tz != 0.0f) {
-        float rw = 0.0f;
-        for (int k = 0; k < kQ; ++k)
-            rw += load_f(f, static_cast<long long>(k) * ncellsPad + pc);
-        rw = fmaxf(rw, 0.05f);
-        w.tx *= rw; w.ty *= rw; w.tz *= rw;
+        if (rwCache < 0.0f) {
+            float rw = 0.0f;
+            for (int k = 0; k < kQ; ++k)
+                rw += load_f(f, static_cast<long long>(k) * ncellsPad + pc);
+            rwCache = fmaxf(rw, 0.05f);
+        }
+        w.tx *= rwCache; w.ty *= rwCache; w.tz *= rwCache;
     }
     return w;
 }
@@ -242,11 +254,24 @@ __global__ void stampOwnerKernel(const std::uint8_t* __restrict__ sub, CellBox b
 }
 
 // ===========================================================================
-// Prescribed wall velocity. For each fluid cell, walk the 18 links; every
-// solid neighbour contributes its owner's rigid velocity at the LINK
-// MIDPOINT (where the half-way bounce-back wall sits). The mean over the
-// cell's solid links becomes its single wall velocity: the core stores one
-// u_w per fluid cell, so a cell bordering two walls gets their average.
+// Prescribed wall velocity, stored on the SOLID cells (WallSlipView,
+// lbm_core.cuh): every solid cell of a moving owner gets that owner's rigid
+// velocity at its wetted surface, so each bounce-back link reads the
+// velocity of the very wall it touches. The earlier layout kept one mean per
+// FLUID cell, and a cell bordering two walls that move differently (a still
+// chassis one cell above a moving road) handed both walls half the road's
+// speed: the Ladd term then put mass in or took it out at every corner of
+// the still wall, and the gap under the chassis sat at many times the
+// dynamic pressure (FoilCFD lowre-fix: a plate one cell over a moving
+// ground lifted at 11 q A, 0.1 q A over a still ground).
+//
+// Where on the solid cell: the half-way bounce-back wall sits at the link
+// midpoints, so the surface point is the mean of the midpoints of the cell's
+// links to plain fluid (cell centre + c_q / 2). A rigid velocity is linear
+// in position, so this is the mean of the link-midpoint velocities, the
+// quantity the old per-fluid-cell mean was built from, taken over the solid
+// side instead. A solid cell with no fluid neighbour is never read; it gets
+// its centre's velocity so the field stays defined.
 // ===========================================================================
 __global__ void wallVelocityKernel(const std::uint8_t* __restrict__ flags,
                                    const std::uint8_t* __restrict__ ownerMap,
@@ -259,39 +284,50 @@ __global__ void wallVelocityKernel(const std::uint8_t* __restrict__ flags,
     const long long ncells = cellsOf(dims);
     if (cell >= ncells) return;
 
-    float sx = 0.0f, sy = 0.0f, sz = 0.0f;
-    int links = 0;
-    if (flags[cell] == kFluid) {
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    // Only a solid with an owner moves; fluid cells, boundary markers and
+    // unowned (static) solids keep zero, so the wall model's slip on the
+    // fluid cells starts from nothing and a still wall stays still.
+    const int slot = (flags[cell] == kSolid) ? slotOf(ownerMap[cell]) : -1;
+    if (slot >= 0) {
         const long long nxny = static_cast<long long>(dims.nx) * dims.ny;
         const int z = static_cast<int>(cell / nxny);
         const long long rem = cell - static_cast<long long>(z) * nxny;
         const int y = static_cast<int>(rem / dims.nx);
         const int x = static_cast<int>(rem - static_cast<long long>(y) * dims.nx);
+        // Mean offset of the wetted link midpoints from the cell centre.
+        float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+        int wet = 0;
 #pragma unroll
         for (int q = 1; q < kQ; ++q) {
             const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
                                           dims.nx, dims.ny, dims.nz, periodicZ);
-            if (n < 0 || flags[n] != kSolid) continue;
-            const int slot = slotOf(ownerMap[n]);
-            if (slot < 0) continue; // an unowned solid: a static wall
-            const OwnerMotion& m = motions[slot];
-            // Link midpoint in lattice coordinates (cell centres at +0.5).
-            const float rx = x + 0.5f + 0.5f * c_cx[q] - m.point[0];
-            const float ry = y + 0.5f + 0.5f * c_cy[q] - m.point[1];
-            const float rz = z + 0.5f + 0.5f * c_cz[q] - m.point[2];
-            // u = v + omega x r
-            sx += m.vel[0] + m.omega[1] * rz - m.omega[2] * ry;
-            sy += m.vel[1] + m.omega[2] * rx - m.omega[0] * rz;
-            sz += m.vel[2] + m.omega[0] * ry - m.omega[1] * rx;
-            ++links;
+            if (n < 0 || flags[n] != kFluid) continue;
+            ox += 0.5f * c_cx[q];
+            oy += 0.5f * c_cy[q];
+            oz += 0.5f * c_cz[q];
+            ++wet;
         }
+        if (wet > 0) {
+            const float inv = 1.0f / static_cast<float>(wet);
+            ox *= inv; oy *= inv; oz *= inv;
+        }
+        const OwnerMotion& m = motions[slot];
+        // Surface point in lattice coordinates (cell centres at +0.5),
+        // relative to the owner's rotation axis point.
+        const float rx = x + 0.5f + ox - m.point[0];
+        const float ry = y + 0.5f + oy - m.point[1];
+        const float rz = z + 0.5f + oz - m.point[2];
+        // u = v + omega x r, scaled by the startup ramp.
+        vx = ramp * (m.vel[0] + m.omega[1] * rz - m.omega[2] * ry);
+        vy = ramp * (m.vel[1] + m.omega[2] * rx - m.omega[0] * rz);
+        vz = ramp * (m.vel[2] + m.omega[0] * ry - m.omega[1] * rx);
     }
     // Every cell is written (zero where no moving wall) so a re-voxelized
     // rotor never leaves a stale velocity behind on a cell it left.
-    const float inv = links > 0 ? ramp / static_cast<float>(links) : 0.0f;
-    uwx[cell] = __half_as_ushort(__float2half_rn(sx * inv));
-    uwy[cell] = __half_as_ushort(__float2half_rn(sy * inv));
-    uwz[cell] = __half_as_ushort(__float2half_rn(sz * inv));
+    uwx[cell] = __half_as_ushort(__float2half_rn(vx));
+    uwy[cell] = __half_as_ushort(__float2half_rn(vy));
+    uwz[cell] = __half_as_ushort(__float2half_rn(vz));
 }
 
 // ===========================================================================
@@ -324,14 +360,16 @@ __global__ void bodyLoadsKernel(const FPop* __restrict__ f,
         const long long rem = cell - static_cast<long long>(z) * nxny;
         const int y = static_cast<int>(rem / dims.nx);
         const int x = static_cast<int>(rem - static_cast<long long>(y) * dims.nx);
-        const CellWall w = cellWall(f, ncellsPad, cell + nxny, cell, uwx, uwy, uwz,
-                                    utx, uty, utz);
+        float rw = -1.0f; // the cell's density, read once a moving link needs it
         for (int q = 1; q < kQ; ++q) {
             const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
                                           dims.nx, dims.ny, dims.nz, periodicZ);
             if (n < 0 || flagsPad[n + nxny] != kSolid) continue;
             const int slot = slotOf(ownerMap[n]);
             if (slot < 0) continue;
+            // The link's own wall velocity and the total the step used.
+            const CellWall w = linkWall(f, ncellsPad, cell + nxny, cell, n, uwx, uwy, uwz,
+                                        utx, uty, utz, rw);
             float px, py, pz;
             linkMomentum(q, load_f(f, static_cast<long long>(q) * ncellsPad + cell + nxny), w,
                          px, py, pz);
@@ -387,16 +425,14 @@ __global__ void surfaceForcesKernel(const FPop* __restrict__ f,
     const long long rem = cell - static_cast<long long>(z) * nxny;
     const int y = static_cast<int>(rem / dims.nx);
     const int x = static_cast<int>(rem - static_cast<long long>(y) * dims.nx);
-    bool loaded = false;
-    CellWall w;
+    float rw = -1.0f; // the cell's density, read once a moving link needs it
     for (int q = 1; q < kQ; ++q) {
         const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
                                       dims.nx, dims.ny, dims.nz, periodicZ);
         if (n < 0 || flagsPad[n + nxny] != kSolid || ownerMap[n] != owner) continue;
-        if (!loaded) {
-            w = cellWall(f, ncellsPad, cell + nxny, cell, uwx, uwy, uwz, utx, uty, utz);
-            loaded = true;
-        }
+        // The link's own wall velocity and the total the step used.
+        const CellWall w = linkWall(f, ncellsPad, cell + nxny, cell, n, uwx, uwy, uwz,
+                                    utx, uty, utz, rw);
         float px, py, pz;
         linkMomentum(q, load_f(f, static_cast<long long>(q) * ncellsPad + cell + nxny), w,
                      px, py, pz);

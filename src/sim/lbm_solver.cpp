@@ -102,6 +102,12 @@ struct LBMSolver::Impl {
     /// are the app's.
     float oddTauMax = 0.0f;
     bool  wallDensityLocal = false;
+    // Library gap walls (setWallNumerics): one-cell gaps keep plain
+    // bounce-back in the wall list and the step pins their wall-normal
+    // momentum (StepParams::gapWalls).
+    bool  gapWalls = false;
+    // Library slip without mass (StepParams::slipMassNeutral).
+    bool  slipMassNeutral = false;
 
     /// @brief Wall velocity the coarse grid's bounce-back links carry this
     /// step: the wall model's slip when it is built, else the caller's
@@ -519,7 +525,8 @@ struct LBMSolver::Impl {
                              int sampleCells, long long levelNcells) {
         wm.free();
         const WallCellList list =
-            buildWallCellList(d, active, clean, sampleCells, &wm.buildStats);
+            buildWallCellList(d, active, clean, sampleCells, &wm.buildStats,
+                              gapWalls);
         if (list.size() == 0) return cudaSuccess;
         const auto n = static_cast<long long>(list.size());
 
@@ -1520,6 +1527,8 @@ cudaError_t LBMSolver::stepN(int n) {
         params.outletRho = s.outletRho;
         params.oddTauMax = s.oddTauMax;
         params.wallDensityLocal = s.wallDensityLocal;
+        params.gapWalls = s.gapWalls;
+        params.slipMassNeutral = s.slipMassNeutral;
         // Macroscopic stores feed rendering once per frame: only the batch's
         // final step pays the extra 16 B/cell of write traffic (plan 11).
         params.writeMacro = (i == n - 1);
@@ -2728,11 +2737,22 @@ void LBMSolver::setInletYaw(float yawRad) {
     impl_->inletSin = std::sin(yawRad);
 }
 
-void LBMSolver::setWallNumerics(float oddTauMax, bool wallDensityLocal) {
+void LBMSolver::setWallNumerics(float oddTauMax, bool wallDensityLocal,
+                                bool gapWalls, bool slipMassNeutral) {
+    Impl& s = *impl_;
+    s.slipMassNeutral = slipMassNeutral;
     // A cap at or below 1/2 (or NaN) would give a negative Lambda: off instead.
-    impl_->oddTauMax = (std::isfinite(oddTauMax) && oddTauMax > 0.5f && oddTauMax < 1e4f)
-                           ? oddTauMax : 0.0f;
-    impl_->wallDensityLocal = wallDensityLocal;
+    s.oddTauMax = (std::isfinite(oddTauMax) && oddTauMax > 0.5f && oddTauMax < 1e4f)
+                      ? oddTauMax : 0.0f;
+    s.wallDensityLocal = wallDensityLocal;
+    if (s.gapWalls == gapWalls) return;
+    s.gapWalls = gapWalls;
+    // The wall lists key their gap exclusion off this: rebuild what exists
+    // (each rebuild is a no-op while the wall model is off or not built).
+    if (!s.initialized) return;
+    s.rebuildWallModelCoarse();
+    s.rebuildWallModelFine();
+    s.rebuildWallModelFiner();
 }
 
 void LBMSolver::setPostCollisionHook(PostCollisionHook hook, void* user) {

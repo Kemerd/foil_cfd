@@ -51,7 +51,8 @@
  *     "wall_model": true | false,                       (optional, true)
  *     "surface_loads": true | false | { "frames": N } | { "every_s": T },
  *                                                       (optional, false)
- *     "field_frames": { "every_s": T, "downsample": d },  (optional)
+ *     "field_frames": { "every_s": T, "downsample": d,    (optional)
+ *                       "velocity": false },             (optional, false)
  *     "preview": { "every_s": 1, "quantity": "speed",   (optional, see below)
  *                  "axis": "z", "position_m": p, "max_pixels": 256 },
  *     "device": { "index": -1, "uuid": "GPU-..." }      (optional)
@@ -131,7 +132,8 @@
  * "Time frames").
  *
  * field_frames writes the flow (speed and gauge pressure, block means,
- * binary16) every every_s of simulated time, one file per frame; the format
+ * binary16; with "velocity": true also the mean velocity, three binary16 per
+ * cell) every every_s of simulated time, one file per frame; the format
  * is docs/FIELD_FRAMES.md and the result's "field_frames" lists the files.
  *
  * preview keeps one small picture of the run up to date while it runs, in
@@ -285,9 +287,11 @@ std::string frameTag(std::int64_t index) {
 
 /// @brief Write one flow frame (docs/FIELD_FRAMES.md, FOILFF01) from the
 /// library's block means. @p vel and @p pres are scratch, reused.
-/// @param dims Receives the frame grid {nx, ny, nz}.
-void writeFieldFrame(foilcfd_sim* sim, const fs::path& file, int downsample, std::uint32_t index, double t,
-                     std::int64_t step, const foilcfd_info& info, const foilcfd_config& cfg,
+/// @param velocity Also write velocity_ms (three binary16 per cell, the
+///                 tunnel frame), the case's field_frames.velocity.
+/// @param dims     Receives the frame grid {nx, ny, nz}.
+void writeFieldFrame(foilcfd_sim* sim, const fs::path& file, int downsample, bool velocity, std::uint32_t index,
+                     double t, std::int64_t step, const foilcfd_info& info, const foilcfd_config& cfg,
                      std::vector<float>& vel, std::vector<float>& pres, std::int32_t dims[3]) {
     // ---- block means from the library ---------------------------------------
     const std::size_t n = static_cast<std::size_t>(info.nx / downsample)
@@ -301,13 +305,15 @@ void writeFieldFrame(foilcfd_sim* sim, const fs::path& file, int downsample, std
           sim, "field frame (pressure)");
 
     // ---- header (256 bytes) -----------------------------------------------------
+    // Speed and pressure always; the velocity's three components on request.
+    const std::uint32_t quantities = velocity ? 3u : 2u;
     std::string buf;
-    buf.reserve(256 + 80 + 4 * n);
+    buf.reserve(256 + 40 * quantities + (velocity ? 10 : 4) * n);
     buf.append("FOILFF01", 8);
     put<std::uint32_t>(buf, 1);   // version
     put<std::uint32_t>(buf, 256); // header_bytes
     for (int k = 0; k < 3; ++k) put<std::uint32_t>(buf, static_cast<std::uint32_t>(dims[k]));
-    put<std::uint32_t>(buf, 2); // quantity_count
+    put<std::uint32_t>(buf, quantities); // quantity_count
     put<std::uint32_t>(buf, 1); // value_type: binary16
     put<std::uint32_t>(buf, static_cast<std::uint32_t>(downsample));
     put<std::uint32_t>(buf, static_cast<std::uint32_t>(info.nx));
@@ -323,12 +329,14 @@ void writeFieldFrame(foilcfd_sim* sim, const fs::path& file, int downsample, std
     buf.append(72, '\0'); // reserved
 
     // ---- quantity table (40 bytes each) --------------------------------------------
-    for (const char* name : {"speed_ms", "pressure_pa"}) {
+    const struct { const char* name; std::uint32_t components; } table[3] = {
+        {"speed_ms", 1}, {"pressure_pa", 1}, {"velocity_ms", 3}};
+    for (std::uint32_t k = 0; k < quantities; ++k) {
         char field[32] = {};
-        std::snprintf(field, sizeof field, "%s", name);
+        std::snprintf(field, sizeof field, "%s", table[k].name);
         buf.append(field, sizeof field);
-        put<std::uint32_t>(buf, 1); // components
-        put<std::uint32_t>(buf, 0); // reserved
+        put<std::uint32_t>(buf, table[k].components); // components
+        put<std::uint32_t>(buf, 0);                   // reserved
     }
 
     // ---- data: speed, then pressure, x fastest ------------------------------------
@@ -338,6 +346,10 @@ void writeFieldFrame(foilcfd_sim* sim, const fs::path& file, int downsample, std
         put<std::uint16_t>(buf, toHalf(s));
     }
     for (std::size_t i = 0; i < n; ++i) put<std::uint16_t>(buf, toHalf(pres[i]));
+    // ---- velocity: u, v, w per cell (interleaved, as NVF stores a vector),
+    //      tunnel frame; a cell with no fluid keeps the NaN the library gave
+    if (velocity)
+        for (std::size_t i = 0; i < 3 * n; ++i) put<std::uint16_t>(buf, toHalf(vel[i]));
     writeFileAtomic(file, buf, "field frame");
 }
 
@@ -593,7 +605,7 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
                 // ---- a flow frame at this step ----
                 const fs::path file =
                     fs::path(surfaceBase.native() + fs::path(".field" + frameTag(fieldCount) + ".fff").native());
-                writeFieldFrame(sim, file, fieldDown, static_cast<std::uint32_t>(fieldCount),
+                writeFieldFrame(sim, file, fieldDown, spec.fieldVelocity, static_cast<std::uint32_t>(fieldCount),
                                 static_cast<double>(fieldNext) * dt, fieldNext, info, cfg, fieldVel, fieldPres,
                                 fieldDims);
                 Value fr = Value::object();
@@ -963,7 +975,9 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
         Value qs = Value::array();
         qs.push(Value::string("speed_ms"));
         qs.push(Value::string("pressure_pa"));
+        if (spec.fieldVelocity) qs.push(Value::string("velocity_ms"));
         ffo.set("quantities", std::move(qs));
+        ffo.set("velocity", Value::boolean(spec.fieldVelocity));
         ffo.set("frames", std::move(fieldList));
         result.set("field_frames", std::move(ffo));
     }

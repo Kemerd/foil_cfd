@@ -193,13 +193,27 @@ struct DeviceLatticeView {
     GridDims            dims;            ///< REAL grid dims (excluding ghosts).
 };
 
-/// @brief Read-only device view of the wall-model slip-velocity field (the
-/// iMEM wall function, lbm_wallmodel.cuh): per UNPADDED cell, the fictitious
-/// wall velocity the bounce-back links of that cell carry, as IEEE half bits
-/// (planar SoA, cellCount() entries each). Zero bits everywhere except listed
-/// wall cells, so the correction term vanishes identically off the surface.
-/// Stored as raw uint16 so host TUs including this header never need
-/// cuda_fp16.h; device code reinterprets via __ushort_as_half.
+/// @brief Read-only device view of the wall-velocity field the Ladd term of
+/// the bounce-back links reads, as IEEE half bits per UNPADDED cell (planar
+/// SoA, cellCount() entries each). Two kinds of cell share the one array:
+///   - a FLUID cell holds the wall model's slip (the iMEM wall function,
+///     lbm_wallmodel.cuh): the fictitious tangential velocity every
+///     bounce-back link of that cell carries on top of the wall's own;
+///   - a SOLID cell holds the wall's OWN velocity (a moving ground, a rotor,
+///     a wheel: the headless library's wallVelocityKernel writes it).
+/// A link from fluid cell x to solid cell s therefore carries
+/// u_w = field[s] + field[x]: each link takes the velocity of the wall it
+/// actually touches. One velocity per fluid cell (the mean over its links)
+/// was the earlier contract, and it is wrong wherever one cell borders two
+/// walls that move differently: a static body one cell above a moving
+/// ground got half the ground's speed on its own links, and the Ladd term
+/// then pumps mass into or out of the cell at every corner where the links
+/// of the static wall are not symmetric about the motion (the 15x drag lift
+/// of a car's chassis plate over its road, FoilCFD lowre-fix). Zero bits
+/// everywhere else, so with no wall model and nothing moving the term
+/// vanishes identically. Stored as raw uint16 so host TUs including this
+/// header never need cuda_fp16.h; device code reinterprets via
+/// __ushort_as_half.
 struct WallSlipView {
     const std::uint16_t* uwx = nullptr; ///< Slip x-velocity (half bits).
     const std::uint16_t* uwy = nullptr; ///< Slip y-velocity (half bits).
@@ -270,6 +284,23 @@ struct StepParams {
     /// form gives or takes momentum a uniform flow over a matched wall
     /// should not see; the headless library turns it on.
     bool  wallDensityLocal = false;
+    /// One-cell gaps, cells with a solid on both sides of an axis (false, the
+    /// app's setting, leaves them alone; the headless library turns it on).
+    /// Such a cell bounces every population along that axis straight back,
+    /// so its momentum along the axis reverses each step and no collision
+    /// damps it; near tau 1/2 a moving wall's Ladd term pumps that mode up to
+    /// the velocity limiter. With this on, the step sets the cell's momentum
+    /// along the axis to the mean of its two walls' (the only value both
+    /// walls allow), moving it between the two axis populations so mass,
+    /// the other components and every second moment are kept.
+    bool  gapWalls = false;
+    /// The wall-model slip's Ladd terms add no mass (false, the app's
+    /// setting; the headless library turns it on). Where a cell's solid links
+    /// are not symmetric about its tangent (corners, grooves, edges) one slip
+    /// for all of them adds 6 sum w_q rho_w (c_q . u_slip) of mass a step;
+    /// with this on, the rest population takes it back, so the slip moves
+    /// momentum only. Flat walls are unchanged (the sum is zero there).
+    bool  slipMassNeutral = false;
 };
 
 /// @brief Result slot of the momentum-exchange force reduction: total lattice

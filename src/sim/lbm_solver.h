@@ -422,8 +422,10 @@ public:
 
     /// @brief Hand the coarse grid a prescribed per-cell moving-wall velocity
     /// (Ladd's moving-boundary bounce-back): every bounce-back link of a fluid
-    /// cell returns its population plus 6 w_q (c_q . u_w), with u_w read from
-    /// @p field at that fluid cell, and the force reduction subtracts the same
+    /// cell returns its population plus 6 w_q (c_q . u_w), with u_w per LINK:
+    /// @p field at the solid cell the link touches (the wall's own velocity)
+    /// plus @p field at the fluid cell (the wall model's slip, zero without
+    /// it), WallSlipView's layout; the force reduction subtracts the same
     /// term. This is the term the iMEM wall model drives; it is used only while
     /// the wall model is OFF (the wall model's own slip wins when it is on).
     /// The pointers are borrowed: the caller keeps them alive until it passes
@@ -441,13 +443,20 @@ public:
     void setOutletDensity(float rho);
 
     /// @brief Wall numerics the headless library runs with (StepParams::
-    /// oddTauMax and ::wallDensityLocal). The defaults, 0 and false, are the
-    /// app's numerics, which stay as they are. Take effect from the next step;
-    /// survive reset() and setFlags().
+    /// oddTauMax, ::wallDensityLocal, ::gapWalls and ::slipMassNeutral). The
+    /// defaults, 0 and false, are the app's numerics, which stay as they
+    /// are. Take effect from the next step; survive reset() and setFlags().
     /// @param oddTauMax  Cap on the TRT odd relaxation time (> 1/2), or 0.
     /// @param wallDensityLocal  Ladd's moving-wall term with the wall cell's
     ///                   own density instead of 1.
-    void setWallNumerics(float oddTauMax, bool wallDensityLocal);
+    /// @param gapWalls   One-cell gaps (walls on both sides of an axis):
+    ///                   plain bounce-back in the wall-model list, and their
+    ///                   wall-normal momentum pinned to the walls' mean.
+    ///                   Changing it rebuilds the wall-model lists.
+    /// @param slipMassNeutral  The wall-model slip adds no mass where a
+    ///                   cell's solid links are not symmetric about it.
+    void setWallNumerics(float oddTauMax, bool wallDensityLocal,
+                         bool gapWalls = false, bool slipMassNeutral = false);
 
     /// @brief Per-step callback run on the freshly collided buffer: the
     /// headless library's body forces (actuator disks and lines,

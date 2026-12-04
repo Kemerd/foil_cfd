@@ -97,7 +97,8 @@ struct WallModelDeviceStats {
 /// @brief Run one wall-model update over the listed cells: sample moments
 /// from @p lattice's f, solve Reichardt for u_tau (Newton, warm-seeded from
 /// the stored value), EMA-blend, then solve the LINEAR iMEM balance for the
-/// slip velocity and scatter it into the half-precision slip arrays.
+/// slip velocity and scatter it into the half-precision slip arrays (the
+/// fluid wall cells' entries; solid cells keep the walls' own velocities).
 /// Unlisted cells are never written — the solver zero-fills the slip field
 /// once at (re)build, which this kernel preserves.
 /// @param list    Device wall-cell list view.
@@ -107,14 +108,16 @@ struct WallModelDeviceStats {
 /// @param uwz     Slip-field z array.
 /// @param params  Level-specific tunables (viscosity, cutoff, EMA).
 /// @param d_stats Device stats block (zeroed here before the launch).
-/// @param base    Optional per-cell velocity of the wall itself (half bits,
-///                same layout as the slip arrays): a moving ground or a
-///                rotor surface. When active, the law of the wall is solved
-///                on the velocity RELATIVE to the wall, the balance counts
-///                the wall's own Ladd term, and each listed cell is written
-///                base + slip, so the arrays the stream-collide reads stay
-///                the total wall velocity. Inactive (the app's case): a
-///                still wall, and the arrays hold the slip alone.
+/// @param base    Optional velocity of the walls themselves (half bits,
+///                WallSlipView's layout: the own velocity on each SOLID
+///                cell): a moving ground or a rotor surface. When active,
+///                the law of the wall is solved on the velocity RELATIVE to
+///                the mean of the cell's walls, and the balance counts each
+///                link's own Ladd term with the velocity of the solid that
+///                link touches. Either way each listed (fluid) cell is
+///                written its slip alone: the stream-collide adds the own
+///                velocity of the solid per link. Inactive (the app's case):
+///                still walls.
 cudaError_t launchWallModelUpdate(WallCellListView list,
                                   DeviceLatticeView lattice,
                                   std::uint16_t* uwx, std::uint16_t* uwy,

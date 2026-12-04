@@ -531,6 +531,9 @@ struct CaseSpec {
     double historyEvery = 0.0;
     double fieldEvery = 0.0;
     int    fieldDown = 0;
+    /// field_frames.velocity: the frames also carry the mean velocity
+    /// (velocity_ms, three binary16 per frame cell, docs/FIELD_FRAMES.md).
+    bool   fieldVelocity = false;
     PreviewSpec preview;
     CaseSpec() = default;
     CaseSpec(const CaseSpec&) = delete;
@@ -674,12 +677,20 @@ inline void parseCase(const fs::path& casePath, CaseSpec& cs) {
     double& fieldEvery = cs.fieldEvery;
     int& fieldDown = cs.fieldDown;
     if (const Value* ff = c.find("field_frames")) {
-        onlyKeys(*ff, "field_frames", {"every_s", "downsample"});
+        onlyKeys(*ff, "field_frames", {"every_s", "downsample", "velocity"});
         fieldEvery = num(need(*ff, "every_s", "field_frames"), "field_frames.every_s");
         if (!(fieldEvery > 0.0) || fieldEvery > 1.0e4)
             throw CaseError("field_frames.every_s must be above 0 and at most 10000");
         fieldDown = static_cast<int>(wholeIn(need(*ff, "downsample", "field_frames"), "field_frames.downsample",
                                              1.0, 64.0));
+        // velocity (optional, false): the mean velocity per frame cell as a
+        // third quantity, for a host that draws the flow in 3-D from a
+        // recording (streamlines, particles, vortex surfaces). Opt in: it
+        // adds three halves per cell, 2.5x a frame's size.
+        if (const Value* v = ff->find("velocity")) {
+            if (!v->isBool()) throw CaseError("field_frames.velocity must be true or false");
+            cs.fieldVelocity = v->b;
+        }
     }
     // motion: the body's speed over time, and the inflow's yaw over time
     // (the body's heading to its path: foilcfd_set_inflow_yaw). Either or

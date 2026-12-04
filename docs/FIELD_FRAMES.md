@@ -8,9 +8,10 @@ the case sets
 "field_frames": { "every_s": 0.002, "downsample": 4 }
 ```
 
-Each frame holds two scalar fields on a coarse grid: the air speed and the
-gauge pressure. Values are IEEE 754 half precision (binary16), so a frame of
-a 512 x 256 x 256 grid at `downsample` 4 is 2 MB. The numbers come from the C
+Each frame holds two scalar fields on a coarse grid, the air speed and the
+gauge pressure, and on request the velocity vector as a third quantity.
+Values are IEEE 754 half precision (binary16), so a frame of a 512 x 256 x
+256 grid at `downsample` 4 is 2 MB, 5 MB with the velocity. The numbers come from the C
 API (`foilcfd_read_field_blocks` in `include/foilcfd/foilcfd.h`); this note
 is the file format and what the numbers mean. Nihil converts these files to
 its own NVF volumes. For one plane of the flow while a run goes on (a
@@ -22,8 +23,9 @@ its own NVF volumes. For one plane of the flow while a run goes on (a
 |---|---|---|
 | `every_s` | number, > 0 | Simulated time between frames [s]. The first frame is taken at `every_s`, then every `every_s` after it, rounded to whole time steps (at least one step apart). At most 10000 frames per run. |
 | `downsample` | whole number, 1 to 64 | Source cells per frame cell along each axis. 1 keeps every cell. |
+| `velocity` | boolean, optional (false) | Also write `velocity_ms`, the velocity vector of each frame cell. A frame then holds 10 bytes per frame cell instead of 4. |
 
-Both keys are required. Unknown keys are refused.
+`every_s` and `downsample` are required. Unknown keys are refused.
 
 ## Where the files go
 
@@ -43,12 +45,13 @@ lists them:
   "every_s": 0.002, "downsample": 4,
   "cells": [128, 64, 64], "origin_m": [0, 0, 0], "cell_m": 0.008,
   "world_to_tunnel": [1, 0, 0, 0, 1, 0, 0, 0, 1],
-  "quantities": ["speed_ms", "pressure_pa"],
+  "quantities": ["speed_ms", "pressure_pa"], "velocity": false,
   "frames": [ { "index": 0, "t_s": 0.002, "step": 250, "file": "run.field.f0000.fff" } ]
 }
 ```
 
-`file` is relative to the result JSON's folder.
+`file` is relative to the result JSON's folder. With `"velocity": true`
+the list reads `["speed_ms", "pressure_pa", "velocity_ms"]`.
 
 ## Layout
 
@@ -62,7 +65,7 @@ All little-endian. A 256-byte header, a quantity table, then the data.
 | 8      | uint32      | version           | 1 |
 | 12     | uint32      | header_bytes      | 256 (the quantity table starts here) |
 | 16     | uint32[3]   | cells             | frame grid nx, ny, nz |
-| 28     | uint32      | quantity_count    | quantities in the table (2) |
+| 28     | uint32      | quantity_count    | quantities in the table (2, or 3 with the velocity) |
 | 32     | uint32      | value_type        | 1 = IEEE 754 binary16 (the only type) |
 | 36     | uint32      | downsample        | source cells per frame cell along each axis |
 | 40     | uint32[3]   | source_cells      | the solver grid nx, ny, nz |
@@ -79,8 +82,8 @@ All little-endian. A 256-byte header, a quantity table, then the data.
 
 | offset | type     | field      | meaning |
 |-------:|----------|------------|---------|
-| 0      | char[32] | name       | NUL-padded ASCII: `speed_ms`, then `pressure_pa` |
-| 32     | uint32   | components | 1 for both |
+| 0      | char[32] | name       | NUL-padded ASCII: `speed_ms`, then `pressure_pa`, then (when asked for) `velocity_ms` |
+| 32     | uint32   | components | 1 for the speed and the pressure, 3 for the velocity |
 | 36     | uint32   | reserved   | 0 |
 
 This is the quantity table of Nihil's NVF (`NIHILVF1`), so a converter copies
@@ -90,7 +93,8 @@ it across.
 
 Starts at `header_bytes + 40 * quantity_count`. For each quantity in table
 order: `nx * ny * nz * components` binary16 values, x fastest, then y, then
-z. Frame cell `(i, j, k)` spans the tunnel-frame box
+z. A vector's components are interleaved per cell (`u v w`, then the next
+cell), as NVF stores one. Frame cell `(i, j, k)` spans the tunnel-frame box
 `origin_m + [i, i+1) * cell_m` along x, and likewise along y and z.
 
 ## What the values are
@@ -106,11 +110,16 @@ boundary layers of the domain (inlet, outlet, slip walls) do not.
 
 - `speed_ms`: the magnitude of the mean velocity of the block's fluid cells
   [m/s]. Speed does not depend on the frame, so world and tunnel agree.
+- `velocity_ms`: the mean velocity of the block's fluid cells [m/s], three
+  components in the TUNNEL frame (the axes of the grid: x downstream, y up).
+  A host that draws in world axes turns each vector with the transpose of
+  `world_to_tunnel`: v_world = R^T v_tunnel. `speed_ms` is its magnitude.
 - `pressure_pa`: the mean gauge pressure of the block's fluid cells [Pa],
   `cs^2 (rho_lat - 1)` scaled to SI with `density_kgm3` (the same pressure
   `foilcfd_read_field` returns).
 - A block with no fluid cell (inside a body, or the boundary layer of the
-  domain at `downsample` 1) holds a quiet NaN (`0x7E00`). Mask on NaN.
+  domain at `downsample` 1) holds a quiet NaN (`0x7E00`) in every quantity
+  and component. Mask on NaN.
 
 Half precision keeps about three significant digits: 0.1 % of a value, plenty
 for a picture and for slices, not for integrating loads (use the result's

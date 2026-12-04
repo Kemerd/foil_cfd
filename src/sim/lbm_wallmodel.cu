@@ -72,10 +72,26 @@ __device__ float solveUTau(float ut, float ys, float nu, float seed) {
     return utau;
 }
 
+/**
+ * @brief Unpadded index of the cell the pull link @p q of wall cell @p cell
+ *        bounces off (x - c_q), the z span wrapped (periodic ghosts mirror
+ *        the opposite real plane). A listed cell is plain fluid, so x - c_x
+ *        and y - c_y stay inside the grid; only z can leave it.
+ */
+__device__ __forceinline__ long long wallNeighbour(long long cell, int q, int nx,
+                                                   long long nxny, long long ncells) {
+    long long n = cell - (wm_cx[q] + static_cast<long long>(nx) * wm_cy[q]
+                          + nxny * wm_cz[q]);
+    if (n < 0) n += ncells;
+    else if (n >= ncells) n -= ncells;
+    return n;
+}
+
 /// @brief The update kernel: one thread per listed wall cell.
 __global__ void wallModelUpdateKernel(WallCellListView list,
                                       const FPop* __restrict__ f,
                                       long long ncellsPad, long long nxny,
+                                      int nx, long long ncells,
                                       std::uint16_t* __restrict__ uwx,
                                       std::uint16_t* __restrict__ uwy,
                                       std::uint16_t* __restrict__ uwz,
@@ -96,13 +112,29 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
 
     // ---- the wall's own velocity (zero for the app's still walls) --------
     // A moving ground or a rotor surface: the law of the wall describes the
-    // flow RELATIVE to the wall, and the cell's stored velocity must stay
-    // wall + slip, since the stream-collide reads one total per cell.
+    // flow RELATIVE to the wall. The own velocity lives on the solid cells
+    // (WallSlipView), one per link; the flow is measured against their mean
+    // over this cell's solid links, and the balance below takes each link's
+    // own value, so a cell between a moving ground and a still body sees
+    // each wall at its own speed.
+    const std::uint32_t mask = list.linkMask[i];
+    const bool moving = base.uwx && base.uwy && base.uwz;
     float vbx = 0.0f, vby = 0.0f, vbz = 0.0f;
-    if (base.uwx && base.uwy && base.uwz) {
-        vbx = __half2float(__ushort_as_half(base.uwx[cell]));
-        vby = __half2float(__ushort_as_half(base.uwy[cell]));
-        vbz = __half2float(__ushort_as_half(base.uwz[cell]));
+    if (moving) {
+        int links = 0;
+#pragma unroll
+        for (int q = 1; q < kQ; ++q) {
+            if (!(mask & (1u << q))) continue;
+            const long long ns = wallNeighbour(cell, q, nx, nxny, ncells);
+            vbx += __half2float(__ushort_as_half(base.uwx[ns]));
+            vby += __half2float(__ushort_as_half(base.uwy[ns]));
+            vbz += __half2float(__ushort_as_half(base.uwz[ns]));
+            ++links;
+        }
+        if (links > 0) {
+            const float inv = 1.0f / static_cast<float>(links);
+            vbx *= inv; vby *= inv; vbz *= inv;
+        }
     }
 
     // ---- moments at the sample cell (padded index = unpadded + nx*ny) -----
@@ -134,10 +166,11 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     // as plain no-slip bounce-back until the flow re-attaches over it.
     if (ut < p.utCutoff) {
         list.uTau[i] = 0.0f;
-        // Plain (moving-wall) bounce-back: the wall's own velocity, no slip.
-        uwx[cell] = __half_as_ushort(__float2half_rn(vbx));
-        uwy[cell] = __half_as_ushort(__float2half_rn(vby));
-        uwz[cell] = __half_as_ushort(__float2half_rn(vbz));
+        // Plain (moving-wall) bounce-back: no slip; each link keeps its own
+        // wall's velocity from the solid cell it touches.
+        uwx[cell] = 0;
+        uwy[cell] = 0;
+        uwz[cell] = 0;
         return;
     }
     const float itx = tx / ut, ity = ty / ut, itz = tz / ut;
@@ -159,11 +192,11 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     // shear force on this cell's stair-step area) and solving for u_w needs
     // no iteration — and no eddy viscosity, the property that makes iMEM fit
     // this solver (Asmuth et al. 2021).
-    // On a moving wall the total stored velocity is V_b + u_w t, so each
-    // link also carries the wall's own Ladd term -6 w (c_q' . V_b); it goes
-    // into M0 and the balance stays linear in the slip alone.
+    // On a moving wall each link carries V_b,q + u_w t (its own wall's
+    // velocity, read from the solid cell, plus this cell's slip), so each
+    // link also carries the wall's own Ladd term -6 w (c_q' . V_b,q); it
+    // goes into M0 and the balance stays linear in the slip alone.
     float m0 = 0.0f, dcoef = 0.0f;
-    const std::uint32_t mask = list.linkMask[i];
     const long long pc = cell + nxny;
     // rho_w of the Ladd term (1 for the app; the cell's own density when the
     // stream-collide uses it, WallModelParams::wallDensityLocal).
@@ -182,8 +215,15 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
         const float ct = -(wm_cx[q] * itx + wm_cy[q] * ity + wm_cz[q] * itz);
         const float fo =
             load_f(f, static_cast<long long>(o) * ncellsPad + pc);
-        // c_o . V_b with c_o = -c_q (zero on a still wall).
-        const float cvb = -(wm_cx[q] * vbx + wm_cy[q] * vby + wm_cz[q] * vbz);
+        // c_o . V_b,q with c_o = -c_q (zero on a still wall).
+        float lbx = 0.0f, lby = 0.0f, lbz = 0.0f;
+        if (moving) {
+            const long long ns = wallNeighbour(cell, q, nx, nxny, ncells);
+            lbx = __half2float(__ushort_as_half(base.uwx[ns]));
+            lby = __half2float(__ushort_as_half(base.uwy[ns]));
+            lbz = __half2float(__ushort_as_half(base.uwz[ns]));
+        }
+        const float cvb = -(wm_cx[q] * lbx + wm_cy[q] * lby + wm_cz[q] * lbz);
         m0 += (2.0f * fo - 6.0f * wm_w[q] * rw * cvb) * ct;
         dcoef += 6.0f * wm_w[q] * rw * ct * ct;
     }
@@ -218,10 +258,11 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
     const float cap = fminf(0.5f * ut, 0.5f * kMaxSimSpeed);
     const float uwClamped = fminf(fmaxf(uw, -cap), cap);
 
-    // Stored: the wall's own velocity plus the tangential slip.
-    uwx[cell] = __half_as_ushort(__float2half_rn(vbx + uwClamped * itx));
-    uwy[cell] = __half_as_ushort(__float2half_rn(vby + uwClamped * ity));
-    uwz[cell] = __half_as_ushort(__float2half_rn(vbz + uwClamped * itz));
+    // Stored: the tangential slip alone, on the fluid cell; the walls' own
+    // velocities stay on their solid cells (WallSlipView).
+    uwx[cell] = __half_as_ushort(__float2half_rn(uwClamped * itx));
+    uwy[cell] = __half_as_ushort(__float2half_rn(uwClamped * ity));
+    uwz[cell] = __half_as_ushort(__float2half_rn(uwClamped * itz));
 
     // ---- UI diagnostics ----------------------------------------------------
     const float yplus = list.sampleDist[i] * utau / nuLaw;
@@ -261,6 +302,7 @@ cudaError_t launchWallModelUpdate(WallCellListView list,
         static_cast<unsigned int>((list.count + kBlock - 1) / kBlock);
     wallModelUpdateKernel<<<blocks, kBlock, 0, stream>>>(
         list, lattice.f, lattice.dims.paddedCellCount(), nxny,
+        lattice.dims.nx, lattice.dims.cellCount(),
         uwx, uwy, uwz, params, d_stats, base);
     return cudaGetLastError();
 }

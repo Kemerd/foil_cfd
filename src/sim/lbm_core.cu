@@ -61,6 +61,26 @@ __device__ __forceinline__ long long pIdx(int x, int y, int z, int nx,
          + nxny * (z + 1);
 }
 
+/**
+ * @brief Unpadded index of the cell a padded index names, the z ghost planes
+ *        folded back onto the real planes they mirror (periodic span).
+ *
+ * The wall-velocity field (WallSlipView) is indexed by unpadded cell, while
+ * a pull or a force link addresses its neighbour through the padded buffer.
+ * A ghost plane only ever holds a copy of the opposite real plane, so the
+ * wall that link touches is that real plane's cell.
+ * @param pn     Padded index, z in [-1, nz].
+ * @param nxny   Cells per z plane.
+ * @param ncells Real cell count (nx * ny * nz).
+ */
+__device__ __forceinline__ long long unpadWrapped(long long pn, long long nxny,
+                                                  long long ncells) {
+    long long n = pn - nxny;
+    if (n < 0) n += ncells;            // ghost z = -1 mirrors z = nz - 1
+    else if (n >= ncells) n -= ncells; // ghost z = nz mirrors z = 0
+    return n;
+}
+
 /// @brief D3Q19 equilibrium for all 19 directions at (rho, u). Second-order
 /// expansion: feq_q = w_q rho (1 + 3 c.u + 4.5 (c.u)^2 - 1.5 u.u), cs^2=1/3.
 __device__ __forceinline__ void equilibrium19(float rho, float ux, float uy,
@@ -380,11 +400,13 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
                                     long long ncells, long long ncellsPad,
                                     long long nxny, int nx,
                                     float tau0, float magicLambda,
+                                    float wallLambda,
                                     float smagPrefactor, float uInlet,
                                     float wInlet,
                                     int writeMacro, WallSlipView slip,
                                     QLinkView qlink, StretchView stretch,
                                     float tauRampMul, float outletRho,
+                                    int gapWalls, int slipMassNeutral,
                                     int wallRhoLocal) {
     const long long cell =
         static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
@@ -434,13 +456,28 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
                 }
                 const float invR = 1.0f / fmaxf(r, 0.05f);
                 const float ux = jx * invR, uy = jy * invR, uz = jz * invR;
-                float shift[kQ];
-                equilibrium19(outletRho - r, ux, uy, uz, shift);
+                // Backflow: a zero-gradient copy has no information about
+                // air coming IN through the outlet, so it hands the column
+                // back whatever the cell upstream holds and the two feed each
+                // other. When a lap ends with the car at rest the whole
+                // tunnel decelerates, air flows back in along the floor, and
+                // with the wall model's slip in that copied column the cells
+                // by the outlet ran up to the velocity limiter within a
+                // second. Inflow through the outlet is therefore given no
+                // normal speed (the directional do-nothing condition: only
+                // outflow is extrapolated), with the tangential part and the
+                // non-equilibrium part kept. Ordinary outflow (ux >= 0) is
+                // the shift it always was.
+                const float uxOut = fmaxf(ux, 0.0f);
+                float feqOld[kQ], feqNew[kQ];
+                equilibrium19(r, ux, uy, uz, feqOld);
+                equilibrium19(outletRho, uxOut, uy, uz, feqNew);
 #pragma unroll
                 for (int q = 0; q < kQ; ++q)
-                    store_f(dst, static_cast<long long>(q) * ncellsPad + pcell, fo[q] + shift[q]);
+                    store_f(dst, static_cast<long long>(q) * ncellsPad + pcell,
+                            fo[q] + (feqNew[q] - feqOld[q]));
                 r = outletRho;
-                jx = ux * r; jy = uy * r; jz = uz * r;
+                jx = uxOut * r; jy = uy * r; jz = uz * r;
             } else {
                 // Plain zero-gradient copy (the app's outlet, unchanged).
 #pragma unroll
@@ -488,7 +525,19 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
     // bounce-back link (most fluid cells touch no solid; surface warps pay
     // one 6-byte read). Dead code when WM is false.
     float uwx = 0.0f, uwy = 0.0f, uwz = 0.0f;
+    float rwWall = 1.0f; // rho_w of the Ladd term (wallRhoLocal), once per cell
     bool uwLoaded = false;
+    // Axis links (q = 1..6) of this cell that bounced off a solid. A cell
+    // with both links of one axis solid sits in a one-cell gap and relaxes
+    // its odd moments with wallLambda (see the TRT rates below).
+    std::uint32_t axisWall = 0;
+    // The wall velocity of each solid axis link (q = 1..6) along its own
+    // c_q: the one-cell-gap constraint below needs it.
+    float axisWallU[kQ] = {};
+    // Mass the wall-model slip's Ladd terms add to this cell this step (the
+    // sum of 6 w_q rho_w (c_q . u_slip) over its solid links): zero on a flat
+    // wall, where the solid links are symmetric about the tangent.
+    float slipMass = 0.0f;
 
     // ISLBM: the relaxation time varies per cell (nu_lat ~ 1/dx(i)^2). Read the
     // per-cell tau and apply the startup ramp to its VISCOSITY part (tau-1/2),
@@ -593,6 +642,7 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
 
         const std::uint8_t nf = flags[pn];
         const bool solid = (nf == kFlagSolid);
+        if (solid && q <= 6) axisWall |= 1u << q;
         const bool slipY = (nf == kFlagSlipT) || (nf == kFlagSlipB);
         const bool slipZ = (nf == kFlagSlipF) || (nf == kFlagSlipK);
 
@@ -649,6 +699,15 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
             // (rho_w = 1, O(Ma^2) error). u_w is zero bits for every cell the
             // wall model excluded, so vanes and degenerate cells stay exact
             // plain bounce-back even inside the WM instantiation.
+            //
+            // u_w is PER LINK (WallSlipView): the wall's own velocity, stored
+            // on the solid cell this link bounces off, plus this cell's slip.
+            // A cell between a moving ground and a still body therefore hands
+            // the ground's links the ground's speed and the body's links none;
+            // one mean velocity for both made the still body's links move,
+            // and where those links are not symmetric about the motion (the
+            // body's leading and trailing corners) the Ladd term turned into
+            // a mass source of order rho u_w / 6 per step.
             if (solid) {
                 if (!uwLoaded) {
                     uwx = __half2float(__ushort_as_half(slip.uwx[cell]));
@@ -659,19 +718,85 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
                     // density (the sum of its post-collision populations, the
                     // same buffer the pull reads), so a uniform flow at any
                     // density is an exact fixed point of the moving wall.
-                    // Scaled into the velocity once; surface cells only.
+                    // Computed once per cell; surface cells only.
                     if (wallRhoLocal) {
                         float rw = 0.0f;
 #pragma unroll
                         for (int k = 0; k < kQ; ++k)
                             rw += load_f(src, static_cast<long long>(k) * ncellsPad + pcell);
-                        rw = fmaxf(rw, 0.05f);
-                        uwx *= rw; uwy *= rw; uwz *= rw;
+                        rwWall = fmaxf(rw, 0.05f);
                     }
                 }
+                // The wall's own velocity, read from the solid cell (zero for
+                // every still wall, so the app's slip-only arithmetic is
+                // unchanged bit for bit: x + 0 is x).
+                const long long ns = unpadWrapped(pn, nxny, ncells);
+                float lx = uwx + __half2float(__ushort_as_half(slip.uwx[ns]));
+                float ly = uwy + __half2float(__ushort_as_half(slip.uwy[ns]));
+                float lz = uwz + __half2float(__ushort_as_half(slip.uwz[ns]));
+                if (q <= 6) axisWallU[q] = d_cx[q] * lx + d_cy[q] * ly + d_cz[q] * lz;
+                if (wallRhoLocal) { lx *= rwWall; ly *= rwWall; lz *= rwWall; }
                 fpop[q] += 6.0f * d_w[q]
-                         * (d_cx[q] * uwx + d_cy[q] * uwy + d_cz[q] * uwz);
+                         * (d_cx[q] * lx + d_cy[q] * ly + d_cz[q] * lz);
+                slipMass += 6.0f * d_w[q] * rwWall
+                          * (d_cx[q] * uwx + d_cy[q] * uwy + d_cz[q] * uwz);
             }
+        }
+    }
+
+    if constexpr (WM) if (slipMassNeutral) {
+        // ---- the slip moves momentum, never mass ---------------------------
+        // The wall model's slip is one tangential velocity for every solid
+        // link of the cell. On a flat wall those links are symmetric about
+        // the tangent and their Ladd terms add no mass. In a corner, a groove
+        // or at an edge they are not (sum of w_q c_q over the solid links
+        // leans off the wall normal), and the slip adds or takes
+        // 6 sum w_q (c_q . u_slip) of mass every step, a source that does not
+        // decay. With the wall model on at the tau floor (real air on 8 mm
+        // cells), a post and an overhang on a plate over a running road ran up
+        // to the velocity limiter at step 20679 from it, and the RC car's lap
+        // from the corners of its brackets. The rest population gives the
+        // mass back (it carries no momentum, so the slip's momentum and every
+        // stress are as they were); a flat wall's cells subtract zero. The
+        // wall's own velocity (a moving ground, a rotor) keeps its Ladd
+        // mass: that is the moving wall's, not the model's.
+        fpop[0] -= slipMass;
+    }
+
+    if constexpr (WM) if (gapWalls) {
+        // ---- one-cell gaps: the wall-normal momentum between two walls ----
+        // A fluid cell with a wall on BOTH sides of an axis (a chassis one
+        // cell above its road) bounces every population with a component
+        // along that axis straight back, so its momentum along the axis
+        // reverses every step: j(n+1) = -j(n) plus whatever its open links
+        // bring. No collision can damp that (collisions conserve momentum),
+        // so the mode is neutral, and at tau near 1/2, where every near-wall
+        // cell carries a strong period-2 part, a moving wall's Ladd term
+        // feeds it until the cell sits at the stability limiter (measured:
+        // the gap cell under a plate's leading edge over a moving ground at
+        // 0.3 lattice speed straight up; without this block the RC car's
+        // lap, wall model on or off, had cells at the limiter from 20 s of
+        // its 42 s on). Both walls stand half a cell away, so the only
+        // normal velocity consistent with them is their own mean; the cell
+        // is given exactly that, by moving the difference between the two
+        // axis populations (mass, the other momentum components and every
+        // second moment stay as they were; the walls take the momentum).
+#pragma unroll
+        for (int a = 0; a < 3; ++a) {
+            const int qp = 1 + 2 * a; // c = +e_a: pulled off the wall at x - e_a
+            const int qm = 2 + 2 * a; // c = -e_a: pulled off the wall at x + e_a
+            if (!(axisWall & (1u << qp)) || !(axisWall & (1u << qm))) continue;
+            float r = 0.0f, ja = 0.0f;
+#pragma unroll
+            for (int q = 0; q < kQ; ++q) {
+                r += fpop[q];
+                ja += (a == 0 ? d_cx[q] : a == 1 ? d_cy[q] : d_cz[q]) * fpop[q];
+            }
+            // The two walls' velocities along +e_a (axisWallU is along c_q).
+            const float target = fmaxf(r, 0.05f) * 0.5f * (axisWallU[qp] - axisWallU[qm]);
+            const float d = 0.5f * (target - ja);
+            fpop[qp] += d;
+            fpop[qm] -= d;
         }
     }
 
@@ -767,8 +892,28 @@ __global__ void streamCollideKernel(const FPop* __restrict__ src,
     // viscosity; the odd rate follows from the magic parameter
     // Lambda = (tau+ - 1/2)(tau- - 1/2), which pins the bounce-back wall to
     // the half-way plane for Lambda = 3/16 (plan 4.1).
+    //
+    // The library caps tau- (StepParams::oddTauMax: near tau+ = 1/2 the
+    // magic Lambda puts tau- in the hundreds, and the odd modes an inlet or
+    // a moving wall writes ring undamped). That cap must not reach a
+    // one-cell gap: a bounce-back wall sits on the half-way plane,
+    // independent of the viscosity, only for Lambda = 3/16 (Ginzburg &
+    // d'Humieres 2003), and moves off it as Lambda leaves that value. In a
+    // gap one cell wide that error is the whole channel: at the capped
+    // Lambda (2.5e-4 at tau+ = 0.5005) the gap under a 0.24 m plate over a
+    // moving ground took the road's drag with no way to let the air back
+    // out, 0.26 N of lift (11 times its dynamic pressure times its area;
+    // 0.002 N with 3/16 in the gap), and the RC car's chassis plate lifted
+    // at 15 times the car's drag. Gap cells (both links of an axis solid)
+    // therefore relax with the magic value (wallLambda); every other cell,
+    // wall cells included, keeps the cap (3/16 at every wall cell let the
+    // outlet's floor and the corners of the car's brackets ring up to the
+    // velocity limiter). The app passes the same Lambda for both.
     const float omP  = 1.0f / tauEff;
-    const float tauM = 0.5f + magicLambda / (tauEff - 0.5f);
+    const bool gapCell = (axisWall & 0x06u) == 0x06u   // x: q 1 and 2
+                      || (axisWall & 0x18u) == 0x18u   // y: q 3 and 4
+                      || (axisWall & 0x60u) == 0x60u;  // z: q 5 and 6
+    const float tauM = 0.5f + (gapCell ? wallLambda : magicLambda) / (tauEff - 0.5f);
     const float omM  = 1.0f / tauM;
 
     // Collide and write. q=0 has no antisymmetric part; the 9 opposite pairs
@@ -930,8 +1075,14 @@ __global__ void forceReductionKernel(const FPop* __restrict__ f,
                         }
                         // Per link, the wall receives c_q (2 f_q - corr): the
                         // Ladd correction momentum never reaches the wall.
+                        // The link's velocity is this cell's slip plus the
+                        // own velocity of the solid it touches (WallSlipView).
+                        const long long ns = unpadWrapped(pn, nxny, ncells);
+                        const float lx = uwx + __half2float(__ushort_as_half(slip.uwx[ns]));
+                        const float ly = uwy + __half2float(__ushort_as_half(slip.uwy[ns]));
+                        const float lz = uwz + __half2float(__ushort_as_half(slip.uwz[ns]));
                         corr = 6.0f * d_w[q]
-                             * (d_cx[q] * uwx + d_cy[q] * uwy + d_cz[q] * uwz);
+                             * (d_cx[q] * lx + d_cy[q] * ly + d_cz[q] * lz);
                     }
                     fx += d_cx[q] * (2.0f * fq - corr);
                     fy += d_cy[q] * (2.0f * fq - corr);
@@ -1218,9 +1369,12 @@ cudaError_t launchStreamCollide(DeviceLatticeView src, DeviceLatticeView dst,
             <<<gridFor(ncells), kBlock, 0, stream>>>(
                 src.f, dst.f, src.flags, macroRho, macroU, macroV, macroW,
                 ncells, src.dims.paddedCellCount(), nxny, src.dims.nx,
-                params.tau, lambda, smagPre, params.uInlet, params.wInlet,
+                params.tau, lambda, params.magicLambda, smagPre, params.uInlet,
+                params.wInlet,
                 wantMacro ? 1 : 0, slip, qlink, stretch, params.tauRampMul,
-                params.outletRho, params.wallDensityLocal ? 1 : 0);
+                params.outletRho, params.gapWalls ? 1 : 0,
+                params.slipMassNeutral ? 1 : 0,
+                params.wallDensityLocal ? 1 : 0);
     };
     using T = std::true_type;
     using F = std::false_type;

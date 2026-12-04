@@ -40,6 +40,20 @@
  *      preview file, and the file holds the FLV1 stream docs/LIVE.md gives:
  *      a hello (kind 1, sequence 0) then one frame (kind 2) whose plane has
  *      pixels and whose flags say it is a preview.
+ *   8. Velocity frames: field_frames.velocity adds velocity_ms (three
+ *      binary16 per cell, interleaved, tunnel frame) after speed and
+ *      pressure; the inflow reads (10, 0, 0) upstream, the speed is the
+ *      velocity's magnitude, and a block inside the cube is NaN throughout.
+ *   9. A flat plate at zero incidence, real air at the tau floor (8 mm
+ *      cells, tau 0.5005): in free stream its lift is near zero; one cell
+ *      above a ground running with the air it stays small too (the gap was
+ *      once closed to the air the road drags in: 11 times q times the
+ *      plate's area).
+ *  10. The wall model at low Reynolds number: the same plate with a post
+ *      and an overhang on it, one cell over the running ground, wall model
+ *      on, for 15 s. It once ran away at step 20679 (a one-cell gap's
+ *      wall-normal momentum pumped by the moving wall); it now runs to the
+ *      end with every speed under the limiter.
  *
  * Exit code 0 = pass.
  */
@@ -86,6 +100,28 @@ void writeUnitBox(const fs::path& p) {
         v[i][2] = (i & 4) ? 0.5 : -0.5;
     }
     std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f << "solid box\n";
+    for (const auto& q : faces) {
+        const int tris[2][3] = {{q[0], q[1], q[2]}, {q[0], q[2], q[3]}};
+        for (const auto& t : tris) {
+            f << " facet normal 0 0 0\n  outer loop\n";
+            for (int k : t) f << "   vertex " << v[k][0] << " " << v[k][1] << " " << v[k][2] << "\n";
+            f << "  endloop\n endfacet\n";
+        }
+    }
+    f << "endsolid box\n";
+}
+
+/// @brief Write an axis-aligned box from @p lo to @p hi [m] as ASCII STL
+/// (outward winding), for cases whose bodies are not cubes.
+void writeBox(const fs::path& p, const double lo[3], const double hi[3]) {
+    static const int faces[6][4] = {{0, 2, 6, 4}, {1, 5, 7, 3}, {0, 4, 5, 1},
+                                    {2, 3, 7, 6}, {0, 1, 3, 2}, {4, 6, 7, 5}};
+    double v[8][3];
+    for (int i = 0; i < 8; ++i)
+        for (int k = 0; k < 3; ++k) v[i][k] = ((i >> k) & 1) ? hi[k] : lo[k];
+    std::ofstream f(p, std::ios::binary | std::ios::trunc);
+    f.precision(9);
     f << "solid box\n";
     for (const auto& q : faces) {
         const int tris[2][3] = {{q[0], q[1], q[2]}, {q[0], q[2], q[3]}};
@@ -348,6 +384,8 @@ void testRefusals(const std::string& runner, const fs::path& dir) {
         {"history", R"("history": { "every_s": 0 },)", "history.every_s"},
         {"frames", R"("surface_loads": { "frame": 4 },)", "surface_loads"},
         {"field", R"("field_frames": { "every_s": 0.001, "downsample": 0 },)", "field_frames.downsample"},
+        {"field_velocity", R"("field_frames": { "every_s": 0.001, "downsample": 1, "velocity": 1 },)",
+         "field_frames.velocity"},
         {"yaw_walls", R"("motion": { "yaw_deg": [[0, 0], [0.01, 5]] },)", "periodic"},
         {"yaw_range", R"("motion": { "yaw_deg": [[0, 0], [0.01, 60]] },)", "motion.yaw_deg[1]"},
     };
@@ -721,6 +759,193 @@ void testYaw(const std::string& runner, const fs::path& dir) {
            "the two yaws mirror each other (side force and drag within 5%)");
 }
 
+// ===========================================================================
+// 8. Velocity in the flow frames (docs/FIELD_FRAMES.md, field_frames.velocity)
+// ===========================================================================
+void testVelocityFrames(const std::string& runner, const fs::path& dir) {
+    std::printf("Velocity in the flow frames\n");
+    writeUnitBox(dir / "box.stl");
+    // ---- the frames case's tunnel and cube, one frame at the end, no rotor
+    writeText(dir / "velocity.json", R"({
+  "foilcfd_case": 1,
+  "domain": { "cells": [96, 32, 32], "cell_size_m": 0.01 },
+  "air": { "kinematic_viscosity_m2s": 0.02 },
+  "inflow_ms": [10, 0, 0],
+  "bodies": [ { "name": "cube", "stl": "box.stl", "scale": 0.08, "translation_m": [0.3, 0.16, 0.16] } ],
+  "run": { "steps": 800 },
+  "lattice": { "speed": 0.08 },
+  "field_frames": { "every_s": 0.064, "downsample": 4, "velocity": true }
+})");
+    const fs::path out = dir / "velocity_result.json";
+    const int rc = runCase(runner, dir / "velocity.json", out);
+    expect(rc == 0, "the velocity-frame case runs (exit " + std::to_string(rc) + ")");
+    const Value r = readResult(out);
+    // ---- the result lists the third quantity and says velocity
+    const Value* ff = r.find("field_frames");
+    const Value* qs = ff ? ff->find("quantities") : nullptr;
+    const Value* vflag = ff ? ff->find("velocity") : nullptr;
+    expect(qs && qs->isArray() && qs->a.size() == 3 && qs->a[2].isString() && qs->a[2].s == "velocity_ms"
+               && vflag && vflag->isBool() && vflag->b,
+           "the result lists speed_ms, pressure_pa and velocity_ms, and velocity true");
+    const Value* frames = ff ? ff->find("frames") : nullptr;
+    const Value* fname = (frames && frames->isArray() && !frames->a.empty()) ? frames->a.back().find("file") : nullptr;
+    if (!fname || !fname->isString()) {
+        expect(false, "a flow frame is listed");
+        return;
+    }
+    // ---- layout: three quantities, the third with three components, 10 bytes a cell
+    const std::string b = readAll(dir / fname->s);
+    const std::size_t n = 24 * 8 * 8;
+    const bool layoutOk = b.size() == 256 + 3 * 40 + 10 * n && std::memcmp(b.data(), "FOILFF01", 8) == 0
+                          && at<std::uint32_t>(b, 28) == 3 && std::strncmp(b.data() + 256, "speed_ms", 32) == 0
+                          && at<std::uint32_t>(b, 256 + 32) == 1 && std::strncmp(b.data() + 296, "pressure_pa", 32) == 0
+                          && at<std::uint32_t>(b, 296 + 32) == 1 && std::strncmp(b.data() + 336, "velocity_ms", 32) == 0
+                          && at<std::uint32_t>(b, 336 + 32) == 3;
+    expect(layoutOk, "the frame holds three quantities, velocity_ms with three components (10 bytes a cell)");
+    if (!layoutOk) return;
+    const std::size_t data = 256 + 3 * 40;
+    auto idx = [](int i, int j, int k) { return static_cast<std::size_t>(i) + 24 * (static_cast<std::size_t>(j) + 8 * k); };
+    auto speedAt = [&](std::size_t c) { return halfToFloat(at<std::uint16_t>(b, data + 2 * c)); };
+    auto velAt = [&](std::size_t c, int comp) {
+        return halfToFloat(at<std::uint16_t>(b, data + 4 * n + 2 * (3 * c + static_cast<std::size_t>(comp))));
+    };
+    // ---- upstream: the inflow along +x; the speed is the vector's length
+    const std::size_t up = idx(1, 4, 4);
+    const float u = velAt(up, 0), v = velAt(up, 1), w = velAt(up, 2);
+    std::printf("    upstream block velocity (%.3f, %.3f, %.3f) m/s, speed %.3f\n", u, v, w, speedAt(up));
+    expect(std::fabs(u - 10.0f) < 1.0f && std::fabs(v) < 0.5f && std::fabs(w) < 0.5f,
+           "the block near the inlet moves at (10, 0, 0) m/s (10 %)");
+    double worst = 0.0;
+    for (std::size_t c = 0; c < n; ++c) {
+        const float s = speedAt(c);
+        if (std::isnan(s)) continue;
+        const double mag = std::sqrt(double(velAt(c, 0)) * velAt(c, 0) + double(velAt(c, 1)) * velAt(c, 1)
+                                     + double(velAt(c, 2)) * velAt(c, 2));
+        worst = std::max(worst, std::fabs(mag - s) / std::max(1.0, double(s)));
+    }
+    expect(worst < 2e-3, "every block's speed is its velocity's length (binary16 rounding)");
+    // ---- inside the cube: NaN in every component
+    const std::size_t in = idx(7, 3, 3);
+    expect(std::isnan(velAt(in, 0)) && std::isnan(velAt(in, 1)) && std::isnan(velAt(in, 2)),
+           "the block inside the cube is NaN in all three components");
+}
+
+/// @brief The 0.24 x 0.003 x 0.1725 m plate of tests 9 and 10 (the RC car's
+/// chassis), its underside @p y0 above the floor, centred across a 0.32 m
+/// periodic tunnel.
+void writePlate(const fs::path& p, double y0) {
+    const double lo[3] = {0.24, y0, 0.16 - 0.08625}, hi[3] = {0.48, y0 + 0.003, 0.16 + 0.08625};
+    writeBox(p, lo, hi);
+}
+
+/// @brief A real-air case at the tau floor around @p bodies: 100 x 24 x 40
+/// cells of 8 mm, periodic sides, 0.9714 m/s (the car's top speed), and a
+/// ground running with the air when @p ground is set. @p extra is more
+/// case keys, each line ending in a comma.
+std::string plateCase(const std::string& bodies, bool ground, bool wallModel, double simTime,
+                      const std::string& extra = "") {
+    char run[96];
+    std::snprintf(run, sizeof run, R"("run": { "sim_time_s": %g, "average_last_fraction": 0.3 },)", simTime);
+    return std::string(R"({
+  "foilcfd_case": 1,
+  "domain": { "cells": [100, 24, 40], "cell_size_m": 0.008, "side_walls": "periodic" },
+  "air": { "density_kgm3": 1.225, "kinematic_viscosity_m2s": 1.4607e-5 },
+  "inflow_ms": [0.9714, 0, 0],
+  )") + (ground ? R"("ground": { "velocity_ms": [0.9714, 0, 0] },)" : "") + R"(
+  "bodies": [ )" + bodies + R"( ],
+  )" + run + extra + R"(
+  "wall_model": )" + (wallModel ? "true" : "false") + "\n}";
+}
+
+/// @brief Mean force of body @p i, NaN when the result has none.
+void meanForce(const Value& r, std::size_t i, double F[3]) {
+    F[0] = F[1] = F[2] = NAN;
+    const Value* bodies = r.find("bodies");
+    if (!bodies || !bodies->isArray() || bodies->a.size() <= i) return;
+    const Value* m = bodies->a[i].find("mean");
+    const Value* f = m ? m->find("force_n") : nullptr;
+    if (f && f->isArray() && f->a.size() == 3)
+        for (int k = 0; k < 3; ++k) F[k] = f->a[static_cast<std::size_t>(k)].n;
+}
+
+// ===========================================================================
+// 9. A flat plate at zero incidence gives no lift
+// ===========================================================================
+void testFlatPlate(const std::string& runner, const fs::path& dir) {
+    std::printf("Flat plate at zero incidence\n");
+    // q times the plate's area: 0.5 * 1.225 * 0.9714^2 * 0.24 * 0.1725
+    const double qA = 0.5 * 1.225 * 0.9714 * 0.9714 * 0.24 * 0.1725;
+    // ---- in free stream, mid-tunnel
+    writePlate(dir / "plate_free.stl", 0.0945);
+    writeText(dir / "plate_free.json",
+              plateCase(R"({ "name": "plate", "stl": "plate_free.stl", "scale": 1 })", false, false, 3.0));
+    int rc = runCase(runner, dir / "plate_free.json", dir / "plate_free_result.json");
+    double F[3];
+    meanForce(readResult(dir / "plate_free_result.json"), 0, F);
+    std::printf("    free stream: drag %.5f N, lift %.5f N (q A %.4f N)\n", F[0], F[1], qA);
+    expect(rc == 0 && std::isfinite(F[1]) && std::fabs(F[1]) < 0.02 * qA,
+           "in free stream the lift is under 2 % of q A");
+    // ---- one cell over a ground running with the air: the gap row lies
+    //      between the floor (row 0) and the plate (row 2)
+    writePlate(dir / "plate_gap.stl", 0.019);
+    writeText(dir / "plate_gap.json",
+              plateCase(R"({ "name": "plate", "stl": "plate_gap.stl", "scale": 1 })", true, false, 3.0));
+    rc = runCase(runner, dir / "plate_gap.json", dir / "plate_gap_result.json");
+    meanForce(readResult(dir / "plate_gap_result.json"), 0, F);
+    std::printf("    one cell over the running ground: drag %.5f N, lift %.5f N (%.2f q A)\n", F[0], F[1],
+                F[1] / qA);
+    expect(rc == 0 && std::isfinite(F[1]) && std::fabs(F[1]) < 0.25 * qA,
+           "one cell over the running ground the lift is under a quarter of q A (it was 11 q A)");
+}
+
+// ===========================================================================
+// 10. The wall model at low Reynolds number
+// ===========================================================================
+void testLowReWallModel(const std::string& runner, const fs::path& dir) {
+    std::printf("Wall model at low Reynolds number\n");
+    // ---- the plate one cell over the running ground, a post on it and an
+    //      overhang on the post (the corners and gaps of a car's brackets);
+    //      Re about 1.6e4 on the plate's length
+    writePlate(dir / "lowre_plate.stl", 0.019);
+    const double postLo[3] = {0.30, 0.022, 0.12}, postHi[3] = {0.34, 0.06, 0.20};
+    const double capLo[3] = {0.28, 0.06, 0.12}, capHi[3] = {0.36, 0.068, 0.20};
+    writeBox(dir / "lowre_post.stl", postLo, postHi);
+    writeBox(dir / "lowre_cap.stl", capLo, capHi);
+    writeText(dir / "lowre.json", plateCase(R"({ "name": "plate", "stl": "lowre_plate.stl", "scale": 1 },
+    { "name": "post", "stl": "lowre_post.stl", "scale": 1 },
+    { "name": "cap", "stl": "lowre_cap.stl", "scale": 1 })",
+                                            true, true, 15.0,
+                                            R"( "field_frames": { "every_s": 15, "downsample": 1, "velocity": true },)"));
+    const fs::path out = dir / "lowre_result.json";
+    const int rc = runCase(runner, dir / "lowre.json", out);
+    const Value r = readResult(out);
+    const Value* err = r.find("error");
+    if (err && err->isString()) std::printf("    (%s)\n", err->s.c_str());
+    const double steps = numAt(r, {"run", "steps"});
+    std::printf("    %g steps, tau %.4f, wall model %s\n", steps, numAt(r, {"run", "tau"}),
+                (r.find("run") && r.find("run")->find("wall_model") && r.find("run")->find("wall_model")->isBool()
+                 && r.find("run")->find("wall_model")->b) ? "on" : "off");
+    expect(rc == 0 && steps > 22000, "the low-Reynolds case with the wall model runs to its end");
+    // ---- the last frame: no block at the velocity limiter (0.30 lattice,
+    //      3.64 m/s here); the air under the plate stays below 3 times the inflow
+    const Value* ff = r.find("field_frames");
+    const Value* frames = ff ? ff->find("frames") : nullptr;
+    const Value* fname = (frames && frames->isArray() && !frames->a.empty()) ? frames->a.back().find("file") : nullptr;
+    const std::string b = (fname && fname->isString()) ? readAll(dir / fname->s) : std::string();
+    const std::size_t n = 100 * 24 * 40;
+    if (b.size() != 256 + 3 * 40 + 10 * n) {
+        expect(false, "the low-Reynolds case's last flow frame is readable");
+        return;
+    }
+    float fastest = 0.0f;
+    for (std::size_t c = 0; c < n; ++c) {
+        const float s = halfToFloat(at<std::uint16_t>(b, 256 + 3 * 40 + 2 * c));
+        if (std::isfinite(s)) fastest = std::max(fastest, s);
+    }
+    std::printf("    fastest air in the last frame %.3f m/s (inflow 0.9714, limiter 3.64)\n", fastest);
+    expect(fastest < 3.0f * 0.9714f, "no air in the last frame runs at more than 3 times the inflow");
+}
+
 } // namespace
 
 int main(int argc, char** argv) {
@@ -744,6 +969,9 @@ int main(int argc, char** argv) {
     testFrames(runner, dir);
     testPreview(runner, dir);
     testYaw(runner, dir);
+    testVelocityFrames(runner, dir);
+    testFlatPlate(runner, dir);
+    testLowReWallModel(runner, dir);
     std::printf("%s (%d failure%s)\n", g_failures ? "FAILED" : "PASSED", g_failures, g_failures == 1 ? "" : "s");
     return g_failures ? 1 : 0;
 }

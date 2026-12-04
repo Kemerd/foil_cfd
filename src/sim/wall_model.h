@@ -81,7 +81,8 @@ struct WallCellList {
 struct WallListStats {
     int listed     = 0; ///< Cells in the final list.
     int excludedVG = 0; ///< Candidates dropped for touching a VG-only solid.
-    int degenerate = 0; ///< Candidates dropped for an unresolvable normal.
+    int degenerate = 0; ///< Candidates dropped for an unresolvable normal, or
+                        ///< (excludeGaps) for walls on both sides of an axis.
 };
 
 /// @brief Scan a flag field and build the wall-model cell list.
@@ -93,6 +94,10 @@ struct WallListStats {
 /// function assumptions (attached log-layer flow) are meaningless on a
 /// vane 1-2 cells thick; those cells keep exact plain bounce-back. Passing
 /// the same vector for both fields (no VGs configured) disables exclusion.
+/// With @p excludeGaps (the headless library), a cell with solid on both
+/// sides of an axis (a one-cell gap: pull links +e and -e both solid) is
+/// excluded as well and counted as degenerate: no outer flow lies between
+/// its walls, and its one slip would act on the links of both walls.
 ///
 /// Normals come from the clean-foil mask only, so a vane rooted on the
 /// surface cannot bend the foil normal under neighboring listed cells.
@@ -103,11 +108,14 @@ struct WallListStats {
 /// @param sampleCells Sampling distance k along the normal, in cells
 ///                    (kWallSampleCellsCoarse / kWallSampleCellsFine).
 /// @param stats       Optional build diagnostics (may be nullptr).
+/// @param excludeGaps Leave one-cell-gap cells on plain bounce-back (false,
+///                    the app's list, keeps them).
 /// @return The wall cell list; empty when no foil surface exists.
 WallCellList buildWallCellList(const GridDims& dims,
                                const std::vector<std::uint8_t>& activeFlags,
                                const std::vector<std::uint8_t>& cleanFlags,
                                int sampleCells,
-                               WallListStats* stats = nullptr);
+                               WallListStats* stats = nullptr,
+                               bool excludeGaps = false);
 
 } // namespace foilcfd
