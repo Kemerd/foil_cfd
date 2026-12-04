@@ -942,6 +942,7 @@ void wallUpdate(foilcfd_sim* sim) {
     if (!sim->wallModel || sim->wm.count <= 0) return;
     WallModelParams p;
     p.wallDensityLocal = true; // as the step's Ladd term (setWallNumerics)
+    p.faceTangentSlip = true;  // no corner's slip pushes into one of its faces
     // The molecular lattice viscosity the step runs at, ramp included.
     p.nuLat = std::max((sim->solver->currentTau() - 0.5f) / 3.0f, 1e-7f);
     // The law of the wall runs on the AIR's viscosity, not the clamped one

@@ -173,7 +173,36 @@ __global__ void wallModelUpdateKernel(WallCellListView list,
         uwz[cell] = 0;
         return;
     }
-    const float itx = tx / ut, ity = ty / ut, itz = tz / ut;
+    float itx = tx / ut, ity = ty / ut, itz = tz / ut;
+    // ---- a slip that stays in every face the cell touches -----------------
+    // The tangent comes from the cell's averaged normal. On a flat wall it
+    // lies in the wall. In a concave corner or a groove the averaged normal
+    // is a diagonal, and the tangent leans into one of the faces: its Ladd
+    // term then pushes momentum into that face every step, a push nothing
+    // takes back (the RC car's pockets between its boards ran to the
+    // velocity limiter against a wall). With faceTangentSlip, a cell that
+    // touches faces on two or three axes (its axis links, q = 1..6, solid
+    // along more than one axis) drops the slip's components along each of
+    // those axes, so the slip runs along the corner's edge. A flat wall
+    // (one axis) and a convex edge (no axis link) keep their tangent as it
+    // was. A slip with less than a fifth of its length left gets no slip.
+    const bool faceX = (mask & ((1u << 1) | (1u << 2))) != 0;
+    const bool faceY = (mask & ((1u << 3) | (1u << 4))) != 0;
+    const bool faceZ = (mask & ((1u << 5) | (1u << 6))) != 0;
+    if (p.faceTangentSlip && (int(faceX) + int(faceY) + int(faceZ)) >= 2) {
+        if (faceX) itx = 0.0f;
+        if (faceY) ity = 0.0f;
+        if (faceZ) itz = 0.0f;
+        const float tn = sqrtf(itx * itx + ity * ity + itz * itz);
+        if (!(tn > 0.2f)) {
+            list.uTau[i] = 0.0f;
+            uwx[cell] = 0;
+            uwy[cell] = 0;
+            uwz[cell] = 0;
+            return;
+        }
+        itx /= tn; ity /= tn; itz /= tn;
+    }
 
     // ---- friction velocity: Newton on Reichardt, EMA against the stored
     // value so the u_tau <-> u_w feedback loop cannot ring ------------------

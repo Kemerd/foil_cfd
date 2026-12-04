@@ -82,6 +82,12 @@ struct WallModelParams {
     /// cell's own density (StepParams::wallDensityLocal); the balance then
     /// does the same. False (the app) keeps rho_w = 1.
     bool wallDensityLocal = false;
+    /// In a cell whose axis links (q = 1..6) are solid along two or three
+    /// axes (a concave corner), drop the slip's components along those axes,
+    /// so the slip runs along the corner instead of pushing into one of its
+    /// faces (the headless library). Flat walls and convex edges are
+    /// unchanged. False (the app) keeps the tangent of the averaged normal.
+    bool faceTangentSlip = false;
 };
 
 /// @brief Device accumulator for the UI readout, zeroed by the launch

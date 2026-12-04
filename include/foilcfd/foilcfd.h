@@ -151,6 +151,12 @@
  *     population takes it back. A post with an overhang on a plate over a
  *     running road, 8 mm cells in real air, ran to the velocity limiter at
  *     step 20679 from that source; it now runs to the end.
+ *   - In a concave corner (a cell touching faces on two or three axes) the
+ *     slip runs along the corner: the tangent of the averaged normal leans
+ *     into one face there and pushed air into it every step (the RC car's
+ *     pockets between its boards held cells at the velocity limiter for
+ *     most of a lap; the fastest air is now 1.3 times the inflow). Flat
+ *     walls and convex edges keep their tangent.
  *   - Loads averaged over two steps. Near tau 1/2 the even moments barely
  *     relax, so a moving wall's momentum exchange alternates step to step
  *     with nearly equal and opposite parts (a floor running with real air:
