@@ -24,6 +24,7 @@
 #include <cstring>
 #include <limits>
 #include <string>
+#include <unordered_map>
 #include <vector>
 
 #include "foilcfd/foilcfd.h"
@@ -288,11 +289,200 @@ inline double defaultPosition(foilcfd_sim* sim, const CaseSpec& cs, const foilcf
 
 /// @brief One STL body's triangles as the pressure needs them: unit normal
 /// and area per triangle, in foilcfd_get_triangles order.
+///
+/// Why a patch. The solver hands each wall link's force to the nearest
+/// triangle, so a triangle much smaller than a cell either owns no link (most
+/// of a CAD mesh: its force is exactly zero) or owns a cell's worth of force
+/// on a sliver of area. One triangle's force over its own area then reads
+/// thousands of pascals on a body whose dynamic pressure is under one
+/// (docs/SURFACE_LOADS.md: "integrate over patches of a few cells, not single
+/// small facets"). The frame therefore reads every triangle over its patch:
+///
+///   bin    a cube one cell on a side holding the triangles whose centroids
+///          fall in it, apart for each of six facing classes (the axis the
+///          normal leans to most, and its sign), so the two faces of a thin
+///          plate never share a patch.
+///   patch  a triangle's own bin and the 26 around it, same class.
+///   floor  a patch with less area than one cell face is read as if it had
+///          one: the solver cannot put a force on less than a cell face.
+///
+/// A triangle larger than a few cells is alone in its patch, and its values
+/// are exactly its own force over its own area, as they always were.
 struct Surface {
     std::int32_t body = -1;
     std::vector<float> normalArea; ///< 4 floats per triangle: nx, ny, nz, area [m^2].
     std::vector<double> forces;    ///< Scratch: 3 doubles per triangle.
+    std::vector<std::uint32_t> bin;    ///< Each triangle's bin (empty: every triangle is read alone).
+    std::vector<std::uint32_t> start;  ///< Bin b's patch is around[start[b]] .. around[start[b + 1] - 1].
+    std::vector<std::uint32_t> around; ///< The bins of each patch, the bin itself among them.
+    double floorArea = 0.0;            ///< One cell face [m^2]: the least area a patch is read over.
+    std::vector<double> own;           ///< Scratch: 5 doubles per bin (area, F . n, tangential F x y z).
+    std::vector<double> patch;         ///< Scratch: the same five, summed over each bin's patch.
 };
+
+/// @brief Doubles kept per bin: area, the force along the normals, and the
+/// tangential force's three components.
+constexpr std::size_t kPatchSums = 5;
+
+/// @brief The facing class of a normal: the axis it leans to most and its
+/// sign (0..5), or 6 for a normal with no direction.
+inline int facingClass(double nx, double ny, double nz) {
+    const double ax = std::fabs(nx), ay = std::fabs(ny), az = std::fabs(nz);
+    if (!(ax + ay + az > 0.0) || !std::isfinite(ax + ay + az)) return 6;
+    if (ax >= ay && ax >= az) return nx < 0.0 ? 1 : 0;
+    if (ay >= az) return ny < 0.0 ? 3 : 2;
+    return nz < 0.0 ? 5 : 4;
+}
+
+/// @brief Bin @p s's triangles into cells of @p cell and list each bin's
+/// patch (see Surface). Leaves the bins empty, so every triangle is read
+/// alone, when the triangles cannot be binned: no triangles, a cell that is
+/// not a positive number, corners that are not numbers, or a body so large
+/// against the cell that its bins cannot be numbered.
+/// @param tris 9 floats per triangle, in foilcfd_get_triangles order.
+/// @param cell The solver's cell edge [m].
+inline void buildPatches(Surface& s, const std::vector<float>& tris, double cell) {
+    s.bin.clear();
+    s.start.clear();
+    s.around.clear();
+    s.floorArea = 0.0;
+    const std::size_t nt = s.normalArea.size() / 4;
+    if (nt == 0 || tris.size() < 9 * nt || !std::isfinite(cell) || !(cell > 0.0)) return;
+
+    // ---- centroids and their box: the bins count from its low corner ----
+    std::vector<double> c(3 * nt);
+    double lo[3] = {0, 0, 0}, hi[3] = {0, 0, 0};
+    for (std::size_t t = 0; t < nt; ++t) {
+        const float* v = &tris[9 * t];
+        for (int k = 0; k < 3; ++k) {
+            const double x = (double(v[k]) + double(v[3 + k]) + double(v[6 + k])) / 3.0;
+            if (!std::isfinite(x)) return;
+            c[3 * t + k] = x;
+            if (t == 0 || x < lo[k]) lo[k] = x;
+            if (t == 0 || x > hi[k]) hi[k] = x;
+        }
+    }
+    double n[3];
+    for (int k = 0; k < 3; ++k) n[k] = std::floor((hi[k] - lo[k]) / cell) + 1.0;
+    // ---- every bin key must stay a whole number a 64-bit integer holds ----
+    if (!(n[0] * n[1] * n[2] * 7.0 < 9.0e15)) return;
+    const auto nx = static_cast<std::int64_t>(n[0]), ny = static_cast<std::int64_t>(n[1]), nz = static_cast<std::int64_t>(n[2]);
+
+    // ---- each triangle into its bin; bins are numbered as triangles first reach them ----
+    std::unordered_map<std::uint64_t, std::uint32_t> ids;
+    std::vector<std::int64_t> cells; // 4 per bin: i, j, l and the class
+    s.bin.resize(nt);
+    const auto keyOf = [&](std::int64_t i, std::int64_t j, std::int64_t l, int cls) {
+        return static_cast<std::uint64_t>(((l * ny + j) * nx + i) * 7 + cls);
+    };
+    for (std::size_t t = 0; t < nt; ++t) {
+        const std::int64_t i = std::min<std::int64_t>(nx - 1, std::max<std::int64_t>(0, static_cast<std::int64_t>(std::floor((c[3 * t] - lo[0]) / cell))));
+        const std::int64_t j = std::min<std::int64_t>(ny - 1, std::max<std::int64_t>(0, static_cast<std::int64_t>(std::floor((c[3 * t + 1] - lo[1]) / cell))));
+        const std::int64_t l = std::min<std::int64_t>(nz - 1, std::max<std::int64_t>(0, static_cast<std::int64_t>(std::floor((c[3 * t + 2] - lo[2]) / cell))));
+        const float* na4 = &s.normalArea[4 * t];
+        const int cls = facingClass(na4[0], na4[1], na4[2]);
+        const auto found = ids.emplace(keyOf(i, j, l, cls), static_cast<std::uint32_t>(cells.size() / 4));
+        if (found.second) {
+            cells.push_back(i);
+            cells.push_back(j);
+            cells.push_back(l);
+            cells.push_back(cls);
+        }
+        s.bin[t] = found.first->second;
+    }
+
+    // ---- each bin's patch: the bins of its class in the 3 x 3 x 3 cells around it that hold a triangle ----
+    const std::size_t bins = cells.size() / 4;
+    s.start.resize(bins + 1);
+    for (std::size_t b = 0; b < bins; ++b) {
+        s.start[b] = static_cast<std::uint32_t>(s.around.size());
+        const std::int64_t i = cells[4 * b], j = cells[4 * b + 1], l = cells[4 * b + 2];
+        const int cls = static_cast<int>(cells[4 * b + 3]);
+        for (std::int64_t dl = -1; dl <= 1; ++dl) {
+            const std::int64_t ll = l + dl;
+            if (ll < 0 || ll >= nz) continue;
+            for (std::int64_t dj = -1; dj <= 1; ++dj) {
+                const std::int64_t jj = j + dj;
+                if (jj < 0 || jj >= ny) continue;
+                for (std::int64_t di = -1; di <= 1; ++di) {
+                    const std::int64_t ii = i + di;
+                    if (ii < 0 || ii >= nx) continue;
+                    const auto it = ids.find(keyOf(ii, jj, ll, cls));
+                    if (it != ids.end()) s.around.push_back(it->second);
+                }
+            }
+        }
+    }
+    s.start[bins] = static_cast<std::uint32_t>(s.around.size());
+    s.floorArea = cell * cell;
+}
+
+/// @brief Sum @p s.forces over every bin's patch into @p s.patch: per bin
+/// the patch's area, its force along each triangle's own normal and its
+/// tangential force. A triangle of zero area, or whose force is not a
+/// number, adds nothing, so one bad record never spoils its neighbours.
+/// With no bins (buildPatches could not bin the body) it does nothing.
+inline void gatherPatches(Surface& s) {
+    const std::size_t nt = s.normalArea.size() / 4;
+    if (s.bin.size() != nt || s.start.empty() || s.forces.size() < 3 * nt) return;
+    const std::size_t bins = s.start.size() - 1;
+    s.own.assign(kPatchSums * bins, 0.0);
+    s.patch.assign(kPatchSums * bins, 0.0);
+    // ---- the bins' own sums first ... ----
+    for (std::size_t t = 0; t < nt; ++t) {
+        const float* na4 = &s.normalArea[4 * t];
+        const double* F = &s.forces[3 * t];
+        const double fn = F[0] * na4[0] + F[1] * na4[1] + F[2] * na4[2];
+        if (!(na4[3] > 0.0f) || !std::isfinite(fn) || !std::isfinite(F[0] + F[1] + F[2])) continue;
+        double* o = &s.own[kPatchSums * s.bin[t]];
+        o[0] += na4[3];
+        o[1] += fn;
+        for (int k = 0; k < 3; ++k) o[2 + k] += F[k] - fn * na4[k];
+    }
+    // ---- ... then each bin's patch, over the neighbours listed when the bins were made ----
+    for (std::size_t b = 0; b < bins; ++b) {
+        double* out = &s.patch[kPatchSums * b];
+        for (std::uint32_t q = s.start[b]; q < s.start[b + 1]; ++q) {
+            const double* o = &s.own[kPatchSums * s.around[q]];
+            for (std::size_t k = 0; k < kPatchSums; ++k) out[k] += o[k];
+        }
+    }
+}
+
+/// @brief Triangle @p t's gauge pressure [Pa] and wall shear [Pa] (world
+/// frame) after gatherPatches: its patch's force over its patch's area, the
+/// area never under one cell face. A triangle of zero area reads NaN. With
+/// no bins, the triangle's own force over its own area.
+/// @param tau Out: 3 doubles (may be null when only the pressure is wanted).
+/// @return The pressure: positive pushes into the wall.
+inline double patchRead(const Surface& s, std::size_t t, double* tau) {
+    const double nan = std::numeric_limits<double>::quiet_NaN();
+    const std::size_t nt = s.normalArea.size() / 4;
+    if (t >= nt || s.forces.size() < 3 * nt || !(s.normalArea[4 * t + 3] > 0.0f)) {
+        if (tau) tau[0] = tau[1] = tau[2] = nan;
+        return nan;
+    }
+    const float* na4 = &s.normalArea[4 * t];
+    if (s.bin.size() != nt || s.start.empty() || s.patch.size() != kPatchSums * (s.start.size() - 1)) {
+        // ---- not binned: the triangle alone ----
+        const double* F = &s.forces[3 * t];
+        const double fn = F[0] * na4[0] + F[1] * na4[1] + F[2] * na4[2];
+        if (tau)
+            for (int k = 0; k < 3; ++k) tau[k] = (F[k] - fn * na4[k]) / na4[3];
+        return -fn / na4[3];
+    }
+    const double* p = &s.patch[kPatchSums * s.bin[t]];
+    const double over = std::max(p[0], s.floorArea);
+    if (!(over > 0.0)) {
+        if (tau) tau[0] = tau[1] = tau[2] = nan;
+        return nan;
+    }
+    if (tau)
+        for (int k = 0; k < 3; ++k) tau[k] = p[2 + k] / over;
+    // The air pushes a wall inward: a positive gauge pressure is a force
+    // against the outward normal.
+    return -p[1] / over;
+}
 
 /// @brief Read body @p body's placed triangles into @p s (after the build).
 /// @param arm Also arm its surface forces (the first foilcfd_get_surface_forces
@@ -317,6 +507,11 @@ inline void loadSurface(foilcfd_sim* sim, std::int32_t body, Surface& s, bool ar
         s.normalArea[4 * t + 3] = static_cast<float>(0.5 * len);
     }
     s.forces.assign(nt * 3, 0.0);
+    // ---- the patches every frame reads the triangles over, from the cell the solver built ----
+    foilcfd_info info{};
+    info.struct_size = sizeof(info);
+    check(foilcfd_get_info(sim, &info), sim, "info");
+    buildPatches(s, tris, info.cell_size_m);
     if (arm && nt > 0) {
         std::int64_t miss = 0;
         check(foilcfd_get_surface_forces(sim, body, s.forces.data(), s.forces.size(), &miss), sim,
@@ -341,7 +536,8 @@ struct FrameStats {
 
 /// @brief Build one frame payload into @p out (cleared first): read the
 /// slice, every body's loads, each rotor's figures and, for each surface,
-/// the per-triangle gauge pressure p = -(F . n) / A.
+/// the per-triangle gauge pressure p = -(sum F . n) / (sum A) over the
+/// triangle's patch (see Surface).
 /// @param slice    In: the request (index, block, quantity); out: n0, n1.
 /// @param pixels   Scratch for the slice's binary16 values.
 /// @param surfaces One per STL body whose pressure is wanted (may be empty).
@@ -468,31 +664,24 @@ inline void buildFrame(foilcfd_sim* sim, const CaseSpec& cs, const foilcfd_info&
         std::int64_t miss = 0;
         check(foilcfd_get_surface_forces(sim, bi, surf->forces.data(), surf->forces.size(), &miss), sim,
               "surface forces");
-        for (std::size_t t = 0; t < nt; ++t) {
-            const float* na4 = &surf->normalArea[4 * t];
-            const double* F = &surf->forces[3 * t];
-            const double fn = F[0] * na4[0] + F[1] * na4[1] + F[2] * na4[2];
-            // The air pushes a wall inward: a positive gauge pressure is a
-            // force against the outward normal.
-            const double p = na4[3] > 0.0f ? -fn / na4[3] : std::numeric_limits<double>::quiet_NaN();
-            put<std::uint16_t>(out, foilcfd::cases::toHalf(static_cast<float>(p)));
-        }
+        // ---- read over each triangle's patch (see Surface): one small
+        //      triangle's own force over its own area is not a pressure ----
+        gatherPatches(*surf);
+        for (std::size_t t = 0; t < nt; ++t)
+            put<std::uint16_t>(out, foilcfd::cases::toHalf(static_cast<float>(patchRead(*surf, t, nullptr))));
         pad8(out);
         if (!shear) continue;
-        // ---- per-triangle wall shear (kBodyShear): the same force's
-        //      tangential part, F - (F . n) n, over the area. With the
-        //      pressure it gives the whole force back: F = A (tau - p n).
-        //      It is the modelled wall friction when the wall model is on,
-        //      plus what the staircase leaves tangential on a small facet
+        // ---- per-triangle wall shear (kBodyShear): the same forces'
+        //      tangential parts, F - (F . n) n, over the same patch. On a
+        //      triangle that is alone in its patch it gives, with the
+        //      pressure, the whole force back: F = A (tau - p n). It is
+        //      the modelled wall friction when the wall model is on, plus
+        //      what the staircase leaves tangential on a small facet
         //      (SURFACE_LOADS.md, "What the forces are") ----
         for (std::size_t t = 0; t < nt; ++t) {
-            const float* na4 = &surf->normalArea[4 * t];
-            const double* F = &surf->forces[3 * t];
-            const double fn = F[0] * na4[0] + F[1] * na4[1] + F[2] * na4[2];
-            for (int k = 0; k < 3; ++k) {
-                const double tau = na4[3] > 0.0f ? (F[k] - fn * na4[k]) / na4[3] : std::numeric_limits<double>::quiet_NaN();
-                put<std::uint16_t>(out, foilcfd::cases::toHalf(static_cast<float>(tau)));
-            }
+            double tau[3];
+            patchRead(*surf, t, tau);
+            for (int k = 0; k < 3; ++k) put<std::uint16_t>(out, foilcfd::cases::toHalf(static_cast<float>(tau[k])));
         }
         pad8(out);
     }

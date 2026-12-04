@@ -19,6 +19,15 @@
  *   3. sum_t A_t (tau_t - p_t n_t) gives the body's force in the record back.
  *   4. With shear off, flag 4 is clear and the frame is exactly the shear
  *      block shorter: older readers read it as before.
+ *   5. The patch read (live_frames.h, Surface), no solver: a plate of
+ *      1 mm facets under 10 mm cells, each cell's force on one facet as the
+ *      solver's nearest-facet rule leaves it, reads the cell's pressure and
+ *      shear on every facet, its two faces apart; and a part smaller than a
+ *      cell face is read over a cell face.
+ *
+ * The plate of checks 1 to 4 has 12 triangles many cells wide, each alone
+ * in its patch, so its values are each triangle's own force over its own
+ * area and the sums of checks 2 and 3 hold to rounding.
  *
  * GPU: one short run on a small grid (a few seconds).
  */
@@ -95,6 +104,86 @@ std::size_t bodyAt(const std::string& b) {
 
 } // namespace
 
+/// @brief Check 5: the patch read on surfaces built here (no solver). The
+/// forces are the ones a uniform load leaves when each cell's force lands on
+/// one small facet, which is what the solver hands back on a fine mesh.
+void checkPatches() {
+    using foilcfd::live::buildPatches;
+    using foilcfd::live::gatherPatches;
+    using foilcfd::live::patchRead;
+    const double cell = 0.01;   // 10 mm cells
+    const int quads = 40;       // a 40 mm plate of 1 mm quads, two triangles each
+    const float mm = 0.001f;
+    std::vector<float> tris;
+    Surface s;
+    // ---- one face of the plate at height z, facing up or down ----
+    const auto face = [&](float z, float nz) {
+        for (int j = 0; j < quads; ++j)
+            for (int i = 0; i < quads; ++i)
+                for (int half = 0; half < 2; ++half) {
+                    const float x0 = i * mm, y0 = j * mm, x1 = (i + 1) * mm, y1 = (j + 1) * mm;
+                    const float a[3] = {half ? x1 : x0, half ? y1 : y0, z};
+                    const float b[3] = {x1, y0, z};
+                    const float c[3] = {x0, y1, z};
+                    tris.insert(tris.end(), a, a + 3);
+                    tris.insert(tris.end(), b, b + 3);
+                    tris.insert(tris.end(), c, c + 3);
+                    const float na[4] = {0.0f, 0.0f, nz, 0.5f * mm * mm};
+                    s.normalArea.insert(s.normalArea.end(), na, na + 4);
+                }
+    };
+    face(0.002f, 1.0f);
+    face(0.0f, -1.0f);
+    // ---- a point facet at the corner (no area, no normal): the bins count
+    //      from the lowest centroid, and with this one there the cell edges
+    //      fall between the facets' rows, not on them ----
+    tris.insert(tris.end(), 9, 0.0f);
+    const float none[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    s.normalArea.insert(s.normalArea.end(), none, none + 4);
+    const std::size_t nt = s.normalArea.size() / 4, perFace = static_cast<std::size_t>(2 * quads * quads);
+    s.forces.assign(3 * nt, 0.0);
+    // ---- 3 Pa pushing down on the top with 0.5 Pa of shear along x, and
+    //      2 Pa of suction under it: each cell's force on the one facet at
+    //      the cell's middle, every other facet holding none ----
+    const double cellFace = cell * cell;
+    for (int cj = 0; cj < 4; ++cj)
+        for (int ci = 0; ci < 4; ++ci) {
+            const std::size_t t = static_cast<std::size_t>(2 * ((10 * cj + 5) * quads + (10 * ci + 5)));
+            s.forces[3 * t] = 0.5 * cellFace;
+            s.forces[3 * t + 2] = -3.0 * cellFace;
+            // F = -p A n with p = -2 and n = -z
+            s.forces[3 * (perFace + t) + 2] = -2.0 * cellFace;
+        }
+    buildPatches(s, tris, cell);
+    expect(s.bin.size() == nt && s.floorArea == cellFace, "the plate's facets are binned by the cell");
+    gatherPatches(s);
+    double worstTop = 0.0, worstUnder = 0.0, worstShear = 0.0;
+    for (std::size_t t = 0; t < perFace; ++t) {
+        double tau[3];
+        worstTop = std::max(worstTop, std::fabs(patchRead(s, t, tau) - 3.0));
+        worstShear = std::max(worstShear, std::fabs(tau[0] - 0.5) + std::fabs(tau[1]) + std::fabs(tau[2]));
+        worstUnder = std::max(worstUnder, std::fabs(patchRead(s, perFace + t, nullptr) + 2.0));
+    }
+    std::printf("    patch read, worst error: top %.3g Pa, underside %.3g Pa, shear %.3g Pa\n", worstTop, worstUnder, worstShear);
+    expect(worstTop < 1e-4 && worstUnder < 1e-4 && worstShear < 1e-4,
+           "every facet reads its cell's pressure and shear, the two faces apart (one facet alone read 600 Pa)");
+    expect(std::isnan(patchRead(s, nt - 1, nullptr)), "a facet with no area reads no value");
+
+    // ---- a part smaller than a cell face: 1 mm^2 holding a cell face's 1 Pa ----
+    Surface sliver;
+    const std::vector<float> one = {0.0f, 0.0f, 0.0f, 0.002f, 0.0f, 0.0f, 0.0f, 0.001f, 0.0f};
+    sliver.normalArea = {0.0f, 0.0f, 1.0f, 1.0e-6f};
+    sliver.forces = {0.0, 0.0, -1.0 * cellFace};
+    buildPatches(sliver, one, cell);
+    gatherPatches(sliver);
+    expect(std::fabs(patchRead(sliver, 0, nullptr) - 1.0) < 1e-6, "less area than a cell face is read over one cell face");
+
+    // ---- a cell that is no size leaves every facet read alone, as before ----
+    buildPatches(sliver, one, 0.0);
+    gatherPatches(sliver);
+    expect(sliver.bin.empty() && std::fabs(patchRead(sliver, 0, nullptr) - 100.0) < 1e-3, "without a cell size a facet is read alone");
+}
+
 int main(int argc, char** argv) {
     if (argc < 2) {
         std::fprintf(stderr, "usage: test_live_shear <scratch folder>\n");
@@ -104,6 +193,7 @@ int main(int argc, char** argv) {
     std::error_code ec;
     fs::create_directories(dir, ec);
     std::printf("Live frame wall shear (flat plate, wall model on)\n");
+    checkPatches();
 
     // ---- a plate 0.32 m long, 0.16 m wide and 0.03 m thick, edge on to a
     //      15 m/s inflow in real air, 2 cm cells: its sides are friction ----

@@ -203,15 +203,29 @@ Then:
    followed, when the triangle count is not 0, by that many binary16 gauge
    pressures [Pa] in `foilcfd_get_triangles` order (the STL's facets less the
    degenerate ones), padded to 8 bytes. The pressure is
-   `p = -(F . n) / A` from the triangle's measured force F, unit outward
-   normal n and area A: positive pushes into the wall.
+   `p = -(sum F . n) / (sum A)` over the triangle's **patch**, from each
+   triangle's measured force F, unit outward normal n and area A: positive
+   pushes into the wall.
+
+   The patch is the triangles whose centroids lie within one cell of the
+   triangle's own (its cell-sized bin and the 26 around it) and that face
+   the same way (the axis the normal leans to most, and its sign), and its
+   area is never taken as less than one cell face. The solver hands each
+   wall link's force to the nearest triangle, so on a mesh finer than the
+   grid most triangles hold no force and a few hold a cell's worth: one
+   such triangle's force over its own area is thousands of pascals on a
+   body whose dynamic pressure is under one (docs/SURFACE_LOADS.md,
+   "integrate over patches of a few cells"). A triangle a few cells wide
+   or wider is alone in its patch and reads `-(F . n) / A` as before.
 
    With flag 4 (the stream asked for it: `--shear` or `shear on`), the
    pressures are followed by the same triangles' **wall shear**: three
    binary16 per triangle, x, y, z [Pa], world frame, padded to 8 bytes.
-   It is `tau = (F - (F . n) n) / A`, the tangential part of the same
-   measured force, so pressure and shear together give the force back:
-   `F = A (tau - p n)`. With the wall model on, F carries the modelled wall
+   It is `tau = sum (F - (F . n) n) / (sum A)`, the tangential parts of
+   the same measured forces over the same patch. On a triangle alone in
+   its patch, pressure and shear together give its force back:
+   `F = A (tau - p n)`; on a fine mesh they give the patch's. The body's
+   whole force is in its record. With the wall model on, F carries the modelled wall
    friction (`foilcfd_get_surface_forces`), so the shear summed over a body
    is the friction the wall model applies; on one small facet it also holds
    what the staircase leaves tangential (docs/SURFACE_LOADS.md, "What the
