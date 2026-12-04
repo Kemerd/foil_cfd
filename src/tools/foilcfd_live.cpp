@@ -20,13 +20,17 @@
  *     --position <m>           the plane's tunnel-frame coordinate (default:
  *                              through the first rotor's point, else the
  *                              bodies' middle)
- *     --quantity speed|pressure|vorticity
+ *     --quantity speed|pressure|vorticity|q
  *     --max-pixels <n>         longest side of the plane (32 .. 1024, 256)
  *     --no-surface             leave out the per-triangle pressure
  *     --no-velocity            leave out the two in-plane velocity planes
  *                              (sent by default, for a viewer's tracers)
  *     --shear                  also send each triangle's wall shear (off by
  *                              default; a structural solver wants it)
+ *     --volume <stride>        also send the whole flow downsampled into a
+ *                              volume (u, v, w, Q, |omega|), at most ten
+ *                              times a second; 0 picks the finest stride
+ *                              the 5 MiB budget allows
  *     --quiet                  no progress lines on stderr
  *   foilcfd_live --version | --build-info
  *
@@ -456,6 +460,7 @@ struct Options {
     bool surface = true;
     bool velocity = true;        ///< Send the in-plane velocity planes (kFlagVelocity).
     bool shear = false;          ///< Send each triangle's wall shear (kBodyShear).
+    int volume = -1;             ///< -1: no volume; 0: the finest the budget allows; else the stride asked.
     bool quiet = false;
 };
 
@@ -576,7 +581,8 @@ void doCommand(RunState& rs, Outbox& out, const std::string& line) {
         if (w[1] == "speed") rs.slice.quantity = FOILCFD_SLICE_SPEED;
         else if (w[1] == "pressure") rs.slice.quantity = FOILCFD_SLICE_PRESSURE;
         else if (w[1] == "vorticity") rs.slice.quantity = FOILCFD_SLICE_VORTICITY;
-        else return refuse("quantity is speed, pressure or vorticity");
+        else if (w[1] == "q") rs.slice.quantity = FOILCFD_SLICE_Q;
+        else return refuse("quantity is speed, pressure, vorticity or q");
         rs.stillDirty = true;
         ack();
     } else if (verb == "velocity" && w.size() == 2 && (w[1] == "on" || w[1] == "off")) {
@@ -589,6 +595,23 @@ void doCommand(RunState& rs, Outbox& out, const std::string& line) {
         rs.slice.shear = w[1] == "on";
         rs.stillDirty = true;
         ack();
+    } else if (verb == "volume" && w.size() == 2 && w[1] == "off") {
+        // ---- volume off: frames stop carrying the volume ----
+        rs.slice.volume = false;
+        ack();
+    } else if (verb == "volume" && (w.size() == 2 || w.size() == 3) && w[1] == "on") {
+        // ---- volume on [stride]: the whole flow, downsampled, at most every
+        //      kVolumeMinIntervalS; no stride (or 0) asks for the finest the
+        //      budget allows, a finer one is raised to it and the ack says so ----
+        double st = 0.0;
+        if (w.size() == 3 && (!parseNumber(w[2], st) || st != std::floor(st) || st < 0 || st > 64))
+            return refuse("volume on wants a stride of 0 (the finest the budget allows) to 64 cells");
+        const bool raised = placeVolume(rs.slice, rs.info, static_cast<int>(st));
+        rs.slice.volume = true;
+        rs.stillDirty = true;
+        ack(raised ? "stride " + std::to_string(rs.slice.volumeStride) + ": the finest a "
+                         + std::to_string(kVolumeMaxBlocks) + "-block volume allows on this grid"
+                   : "stride " + std::to_string(rs.slice.volumeStride));
     } else if (verb == "fps" && w.size() == 2) {
         double f = 0.0;
         if (!parseNumber(w[1], f) || f < 1.0 || f > 60.0) return refuse("fps wants 1 to 60");
@@ -603,8 +626,8 @@ void doCommand(RunState& rs, Outbox& out, const std::string& line) {
         ack();
     } else {
         refuse("unknown command; the commands are pause, resume, rotor <i> rpm <x>, inflow <m/s>, "
-               "slice <x|y|z> <m>, quantity <speed|pressure|vorticity>, velocity <on|off>, shear <on|off>, fps <n>, "
-               "pixels <n>, "
+               "slice <x|y|z> <m>, quantity <speed|pressure|vorticity|q>, velocity <on|off>, shear <on|off>, "
+               "volume <on [stride]|off>, fps <n>, pixels <n>, "
                "quit");
     }
 }
@@ -627,6 +650,11 @@ bool parseArgs(int argc, char** argv, Options& o, int& exitNow) {
         if (a == "--no-surface") { o.surface = false; continue; }
         if (a == "--no-velocity") { o.velocity = false; continue; }
         if (a == "--shear") { o.shear = true; continue; }
+        if (a == "--volume") {
+            if (!next(v) || !parseNumber(v, d) || d < 0 || d > 64 || d != std::floor(d)) return false;
+            o.volume = static_cast<int>(d);
+            continue;
+        }
         if (a == "--connect") {
             if (!next(v)) return false;
             const std::size_t c = v.rfind(':');
@@ -664,6 +692,7 @@ bool parseArgs(int argc, char** argv, Options& o, int& exitNow) {
             if (v == "speed") o.quantity = FOILCFD_SLICE_SPEED;
             else if (v == "pressure") o.quantity = FOILCFD_SLICE_PRESSURE;
             else if (v == "vorticity") o.quantity = FOILCFD_SLICE_VORTICITY;
+            else if (v == "q") o.quantity = FOILCFD_SLICE_Q;
             else return false;
             continue;
         }
@@ -721,6 +750,10 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
                        : pv.on && pv.hasPosition ? pv.positionM
                                                  : defaultPosition(sim, cs, rs.info, rs.slice.axis);
     placeSlice(rs.slice, rs.info, cs.cfg, pos);
+    // ---- the volume's stride: always fixed (the hello names it), sent only
+    //      when asked for ----
+    placeVolume(rs.slice, rs.info, opt.volume > 0 ? opt.volume : 0);
+    rs.slice.volume = opt.volume >= 0;
 
     // ---- hello, then ready ----
     postControl(out, kKindHello, helloJson(cs, rs.info, rs.slice, surfaces, false));
@@ -730,6 +763,11 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
 
     // ---- the loop ----
     std::vector<std::uint16_t> pixels;
+    std::vector<std::uint16_t> volumeBuf; // the volume's five planes, reused frame after frame
+    double lastVolumeAt = -1.0;           // wall time of the last frame that carried the volume
+    double volumeS = 0.0;                 // smoothed cost of a frame with the volume [s]
+    std::size_t volumeBytes = 0;          // the last such frame's payload [bytes]
+    std::size_t plainBytes = 0;           // the last frame's payload without it [bytes]
     std::string frameBuf;
     std::vector<std::string> batch;
     std::uint32_t linesLost = 0;   // commands the reader dropped since the last batch
@@ -749,11 +787,19 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
         st.inflowMs = rs.speeds.inflow;
         st.flags = still ? kFlagPaused : 0u;
         st.dropped = out.dropped.load();
-        buildFrame(sim, cs, rs.info, rs.slice, pixels, surfaces, st, frameBuf);
+        // ---- the volume rides at most one frame per kVolumeMinIntervalS (a
+        //      still always carries it: a paused picture should be whole) ----
+        st.volume = rs.slice.volume && (still || lastVolumeAt < 0.0 || c0 - lastVolumeAt >= kVolumeMinIntervalS);
+        buildFrame(sim, cs, rs.info, rs.slice, pixels, surfaces, st, frameBuf, &volumeBuf);
+        if (st.volume) lastVolumeAt = c0;
+        (st.volume ? volumeBytes : plainBytes) = frameBuf.size();
         ++st.index;
         postFrame(out, frameBuf);
+        // ---- every frame's cost feeds the capture budget, the volume's with
+        //      it, so frames thin out by themselves when the volume is dear ----
         const double cost = nowS() - c0;
         captureS = captureS > 0.0 ? captureS + 0.2 * (cost - captureS) : cost;
+        if (st.volume) volumeS = volumeS > 0.0 ? volumeS + 0.2 * (cost - volumeS) : cost;
     };
     while (!rs.quit) {
         // ---- the viewer gone: stop ----
@@ -832,6 +878,11 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
             std::fprintf(stderr, "[foilcfd] live: step %lld, %.0f steps/s, %.1f frames/s, %u dropped\n",
                          static_cast<long long>(pre.steps + chunk), stepsPerS, out.framesPerS.load(),
                          static_cast<unsigned>(out.dropped.load()));
+            if (rs.slice.volume)
+                std::fprintf(stderr,
+                             "[foilcfd] live: volume stride %d, frame %.2f ms with it (%zu bytes), %.2f ms mean "
+                             "capture, %zu bytes without\n",
+                             rs.slice.volumeStride, 1000.0 * volumeS, volumeBytes, 1000.0 * captureS, plainBytes);
             std::fflush(stderr);
         }
     }
@@ -849,8 +900,8 @@ int main(int argc, char** argv) {
     if (!okArgs) {
         std::fprintf(stderr,
                      "usage: foilcfd_live <case.json> [--connect 127.0.0.1:<port> --token <t>] [--fps n] "
-                     "[--axis x|y|z] [--position m] [--quantity speed|pressure|vorticity] [--max-pixels n] "
-                     "[--no-surface] [--no-velocity] [--shear] [--quiet]\n");
+                     "[--axis x|y|z] [--position m] [--quantity speed|pressure|vorticity|q] [--max-pixels n] "
+                     "[--no-surface] [--no-velocity] [--shear] [--volume stride] [--quiet]\n");
         return 2;
     }
 

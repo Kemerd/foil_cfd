@@ -197,6 +197,8 @@ struct SliceScales {
     float velocity = 1.0f;  ///< dx / dt: lattice speed to m/s.
     float pressure = 0.0f;  ///< rho_phys (dx/dt)^2 / 3: (rho - 1) to Pa.
     float vorticity = 1.0f; ///< 1 / dt: lattice velocity per cell to 1/s.
+    float q = 1.0f;         ///< (dx / dt / U_ref)^2: lattice Q to Q / rate^2,
+                            ///< rate = U_ref / dx (FOILCFD_SLICE_Q).
 };
 
 /// @brief Block means of one plane of the macroscopic fields, written as
@@ -205,7 +207,8 @@ struct SliceScales {
 /// cells count, a pixel with none is the quiet NaN 0x7E00.
 /// @param quantity 0 speed, 1 gauge pressure, 2 vorticity along the normal,
 ///                 3 / 4 the velocity component along the first / second
-///                 in-plane axis.
+///                 in-plane axis, 5 the Q-criterion (full 3-D gradient,
+///                 normalised by SliceScales::q).
 /// @param axis     Plane normal: 0 x, 1 y, 2 z.
 /// @param n0,n1    Pixel grid (in-plane axes in the order of the header).
 cudaError_t launchSliceBlocks(const float* u, const float* v, const float* w,
@@ -213,6 +216,30 @@ cudaError_t launchSliceBlocks(const float* u, const float* v, const float* w,
                               GridDims dims, int quantity, int axis, int index,
                               int block, int n0, int n1, SliceScales scales,
                               std::uint16_t* dst, cudaStream_t stream);
+
+/// @brief SI factors of the downsampled live volume (foilcfd_read_volume).
+struct VolumeScales {
+    float velocity = 1.0f;  ///< dx / dt: lattice speed to m/s.
+    float q = 1.0f;         ///< (dx / dt / U_ref)^2: lattice Q to Q / rate^2.
+    float vorticity = 1.0f; ///< 1 / dt: lattice |omega| to 1/s.
+};
+
+/// @brief The downsampled live volume (foilcfd_read_volume): one thread per
+/// output block loops its block^3 cells. At every plain fluid cell the full
+/// velocity gradient is taken (central differences, one-sided next to a
+/// wall or the grid's edge) and turned into Q = 0.5 (|Omega|^2 - |S|^2) and
+/// |omega|; the block means of u, v, w, Q and |omega| are written as five
+/// planar binary16 planes of out.cellCount() values each (x fastest), a
+/// block with no fluid cell as the quiet NaN 0x7E00.
+/// @param u,v,w  Unpadded macroscopic velocity (lattice units).
+/// @param flags  Unpadded flag field.
+/// @param block  Cells per block edge (>= 1).
+/// @param out    The block grid (floor(n / block) per axis).
+/// @param dst    Device buffer of 5 * out.cellCount() binary16 values.
+cudaError_t launchVolumeBlocks(const float* u, const float* v, const float* w,
+                               const std::uint8_t* flags, GridDims dims, int block,
+                               GridDims out, VolumeScales scales, std::uint16_t* dst,
+                               cudaStream_t stream);
 
 /// @brief Order-independent 64-bit fingerprint of a lattice buffer: every
 /// real cell's flag byte and the bit patterns of its kQ populations are

@@ -890,9 +890,17 @@ typedef enum foilcfd_slice_quantity {
                                        first in-plane axis [m/s] (y for axis 0,
                                        x for axes 1 and 2): with VELOCITY_B, the
                                        in-plane flow a viewer advects tracers in. */
-    FOILCFD_SLICE_VELOCITY_B = 4  /**< Mean velocity component along the plane's
+    FOILCFD_SLICE_VELOCITY_B = 4, /**< Mean velocity component along the plane's
                                        second in-plane axis [m/s] (z for axes 0
                                        and 1, y for axis 2). */
+    FOILCFD_SLICE_Q          = 5  /**< Mean Q-criterion, Q = 0.5 (|Omega|^2 - |S|^2)
+                                       from the full 3-D velocity gradient (central
+                                       differences, one-sided next to a wall),
+                                       divided by rate^2 with rate = U_ref / dx
+                                       [1/s] (foilcfd_info reference_speed_ms over
+                                       cell_size_m): dimensionless, so it stays
+                                       well inside binary16. Positive in a vortex
+                                       core, negative where strain wins. */
 } foilcfd_slice_quantity;
 
 /**
@@ -918,6 +926,38 @@ typedef enum foilcfd_slice_quantity {
 FOILCFD_API foilcfd_status foilcfd_read_slice(foilcfd_sim* sim, int32_t quantity, int32_t axis,
                                               int32_t index, int32_t block, uint16_t* out,
                                               size_t out_count, int32_t out_dims[2]);
+
+/**
+ * @brief The whole flow, block-averaged on the device, as five planes of
+ *        IEEE 754 binary16 bits: what a live viewer draws in 3-D (a velocity
+ *        volume, particles advected through it, a Q-criterion isosurface).
+ *
+ * Block (i, j, k) covers cells [i b, (i+1) b) x [j b, (j+1) b) x
+ * [k b, (k+1) b); the block grid is floor(n / b) per axis, x fastest, then y,
+ * then z. Only plain fluid cells count. At every one of them the full
+ * velocity gradient is taken at full resolution (central differences,
+ * one-sided next to a wall or the grid's edge) before anything is averaged,
+ * so a vortex thinner than a block still shows in the block's Q.
+ *
+ * The planes, each out_dims[0] * out_dims[1] * out_dims[2] values, back to
+ * back in @p out:
+ *   0, 1, 2  the mean velocity u, v, w [m/s], tunnel frame;
+ *   3        the mean Q-criterion divided by rate^2 (dimensionless; see
+ *            FOILCFD_SLICE_Q), rate = U_ref / dx [1/s];
+ *   4        the mean vorticity magnitude |curl u| [1/s].
+ * A block with no fluid cell is the quiet NaN 0x7E00 in all five; a value
+ * past 65504 is infinity (docs/FIELD_FRAMES.md's conventions).
+ *
+ * @param block      Cells per block edge, 1 .. 64, at most the smallest grid
+ *                   dimension.
+ * @param out        Buffer of at least out_count binary16 values.
+ * @param out_count  Values available (5 * blocks).
+ * @param out_dims   Optional: receives the block grid {nx, ny, nz}.
+ * @param out_rate_s Optional: receives rate = U_ref / dx [1/s], the factor
+ *                   plane 3 was divided by twice.
+ */
+FOILCFD_API foilcfd_status foilcfd_read_volume(foilcfd_sim* sim, int32_t block, uint16_t* out,
+                                               size_t out_count, int32_t out_dims[3], double* out_rate_s);
 
 /**
  * @brief A 64-bit fingerprint of the solver state: every population of

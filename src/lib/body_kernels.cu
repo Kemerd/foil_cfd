@@ -517,6 +517,68 @@ __global__ void blockMeansKernel(const float* __restrict__ u, const float* __res
 }
 
 // ===========================================================================
+// The full velocity gradient at one cell, for the Q-criterion and |vorticity|
+// (the Q slice and foilcfd_read_volume). Each partial follows the slice's
+// rule (slicePartial): central between two plain fluid neighbours, one-sided
+// next to a wall or the grid's edge; a cell with no fluid neighbour along
+// some axis has no gradient and is left out of its block's mean.
+// ===========================================================================
+
+/// @brief Linear index of cell (x, y, z) in an unpadded macroscopic array.
+__device__ __forceinline__ long long cellIndex(const GridDims& d, int x, int y, int z) {
+    return static_cast<long long>(x) + static_cast<long long>(d.nx) * (y + static_cast<long long>(d.ny) * z);
+}
+
+/// @brief The derivative of @p f along grid axis @p ax at (x, y, z) per cell:
+/// central between two fluid neighbours, one-sided with one, false with none.
+__device__ __forceinline__ bool cellPartial(const float* __restrict__ f, const std::uint8_t* __restrict__ flags,
+                                            const GridDims& d, int x, int y, int z, int ax, float& out) {
+    const int n = ax == 0 ? d.nx : ax == 1 ? d.ny : d.nz;
+    const int at = ax == 0 ? x : ax == 1 ? y : z;
+    const int dx = ax == 0 ? 1 : 0, dy = ax == 1 ? 1 : 0, dz = ax == 2 ? 1 : 0;
+    const bool hasP = at + 1 < n && flags[cellIndex(d, x + dx, y + dy, z + dz)] == kFluid;
+    const bool hasM = at - 1 >= 0 && flags[cellIndex(d, x - dx, y - dy, z - dz)] == kFluid;
+    if (hasP && hasM) {
+        out = 0.5f * (f[cellIndex(d, x + dx, y + dy, z + dz)] - f[cellIndex(d, x - dx, y - dy, z - dz)]);
+        return true;
+    }
+    const float c = f[cellIndex(d, x, y, z)];
+    if (hasP) { out = f[cellIndex(d, x + dx, y + dy, z + dz)] - c; return true; }
+    if (hasM) { out = c - f[cellIndex(d, x - dx, y - dy, z - dz)]; return true; }
+    return false;
+}
+
+/// @brief The velocity gradient g[i][j] = d u_i / d x_j at a fluid cell, in
+/// lattice units (lattice velocity per cell). False when some partial has no
+/// fluid neighbour to be taken from.
+__device__ __forceinline__ bool cellGradient(const float* __restrict__ u, const float* __restrict__ v,
+                                             const float* __restrict__ w, const std::uint8_t* __restrict__ flags,
+                                             const GridDims& d, int x, int y, int z, float g[3][3]) {
+    const float* comp[3] = {u, v, w};
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j)
+            if (!cellPartial(comp[i], flags, d, x, y, z, j, g[i][j])) return false;
+    return true;
+}
+
+/// @brief Q = 0.5 (|Omega|^2 - |S|^2) = -0.5 sum_ij g_ij g_ji (Hunt, Wray &
+/// Moin 1988): positive where rotation outweighs strain, a vortex core.
+__device__ __forceinline__ float qOf(const float g[3][3]) {
+    float s = 0.0f;
+    for (int i = 0; i < 3; ++i)
+        for (int j = 0; j < 3; ++j) s += g[i][j] * g[j][i];
+    return -0.5f * s;
+}
+
+/// @brief |omega| = |curl u| from the same gradient.
+__device__ __forceinline__ float vortOf(const float g[3][3]) {
+    const float ox = g[2][1] - g[1][2];
+    const float oy = g[0][2] - g[2][0];
+    const float oz = g[1][0] - g[0][1];
+    return sqrtf(ox * ox + oy * oy + oz * oz);
+}
+
+// ===========================================================================
 // Plane slices for live viewers (foilcfd_read_slice). One thread per output
 // pixel; the plane is one cell thick, so a pixel is at most 64 x 64 cells
 // and the loop stays short. Values leave the device as binary16 bits so the
@@ -586,6 +648,16 @@ __global__ void sliceBlocksKernel(const float* __restrict__ u, const float* __re
             } else if (quantity == 4) {
                 // ---- the in-plane flow, second axis ----
                 val = vb[c] * s.velocity;
+            } else if (quantity == 5) {
+                // ---- the Q-criterion from the full 3-D gradient (neighbours
+                //      along the normal too), normalised by rate^2 ----
+                float g[3][3];
+                int x, y, z;
+                if (axis == 0) { x = index; y = a; z = b; }
+                else if (axis == 1) { x = a; y = index; z = b; }
+                else { x = a; y = b; z = index; }
+                if (!cellGradient(u, v, w, flags, dims, x, y, z, g)) continue;
+                val = qOf(g) * s.q;
             } else {
                 float dvb = 0.0f, dva = 0.0f;
                 if (!slicePartial(vb, flags, dims, axis, a, b, index, 1, 0, na, nb, dvb)) continue;
@@ -598,6 +670,64 @@ __global__ void sliceBlocksKernel(const float* __restrict__ u, const float* __re
             ++n;
         }
     dst[i] = n > 0 ? __half_as_ushort(__float2half_rn(static_cast<float>(sum / n))) : static_cast<std::uint16_t>(0x7E00u);
+}
+
+// ===========================================================================
+// The downsampled live volume (foilcfd_read_volume): one thread per output
+// block loops its block^3 cells; the gradient is taken at full resolution,
+// cell by cell, and only then averaged, so a vortex thinner than a block
+// still raises the block's Q (a gradient of block means would smear it away).
+// Five planar binary16 planes leave the device: u, v, w [m/s], Q / rate^2 and
+// |omega| [1/s]; a block with no plain fluid cell is the quiet NaN 0x7E00.
+// ===========================================================================
+__global__ void volumeBlocksKernel(const float* __restrict__ u, const float* __restrict__ v,
+                                   const float* __restrict__ w, const std::uint8_t* __restrict__ flags,
+                                   GridDims dims, int block, GridDims out, VolumeScales s,
+                                   std::uint16_t* __restrict__ dst) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long nOut = cellsOf(out);
+    if (i >= nOut) return;
+    const long long outXY = static_cast<long long>(out.nx) * out.ny;
+    const int bz = static_cast<int>(i / outXY);
+    const long long rem = i - static_cast<long long>(bz) * outXY;
+    const int by = static_cast<int>(rem / out.nx);
+    const int bx = static_cast<int>(rem - static_cast<long long>(by) * out.nx);
+    // ---- sums over the block's fluid cells; Q and |omega| over the cells that
+    //      also have a gradient (a fluid cell walled in on some axis has none) ----
+    double su = 0.0, sv = 0.0, sw = 0.0, sq = 0.0, so = 0.0;
+    int n = 0, ng = 0;
+    for (int z = bz * block; z < (bz + 1) * block; ++z)
+        for (int y = by * block; y < (by + 1) * block; ++y)
+            for (int x = bx * block; x < (bx + 1) * block; ++x) {
+                const long long c = cellIndex(dims, x, y, z);
+                if (flags[c] != kFluid) continue;
+                su += u[c];
+                sv += v[c];
+                sw += w[c];
+                ++n;
+                float g[3][3];
+                if (!cellGradient(u, v, w, flags, dims, x, y, z, g)) continue;
+                // ---- scaled per cell, as the slice does, so a stride-1 volume
+                //      and a block-1 Q slice hold the same bits ----
+                sq += qOf(g) * s.q;
+                so += vortOf(g) * s.vorticity;
+                ++ng;
+            }
+    const std::uint16_t nanBits = static_cast<std::uint16_t>(0x7E00u);
+    auto half = [](double x) { return __half_as_ushort(__float2half_rn(static_cast<float>(x))); };
+    if (n == 0) {
+        for (int k = 0; k < 5; ++k) dst[k * nOut + i] = nanBits;
+        return;
+    }
+    const double inv = 1.0 / static_cast<double>(n);
+    dst[i] = half(su * inv * s.velocity);
+    dst[nOut + i] = half(sv * inv * s.velocity);
+    dst[2 * nOut + i] = half(sw * inv * s.velocity);
+    // ---- no gradient anywhere in the block (one fluid cell in a crack): the
+    //      velocity is real, the rotation is unknown; 0 says "no vortex here" ----
+    const double invG = ng > 0 ? 1.0 / static_cast<double>(ng) : 0.0;
+    dst[3 * nOut + i] = half(sq * invG);
+    dst[4 * nOut + i] = half(so * invG);
 }
 
 /// @brief splitmix64 finalizer (Steele, Lea & Flood 2014): a cheap, well
@@ -752,7 +882,7 @@ cudaError_t launchSliceBlocks(const float* u, const float* v, const float* w,
                               std::uint16_t* dst, cudaStream_t stream) {
     // ---- cheap guards: the C API checked the request, this keeps a wrong
     //      internal caller from reading past the grid ----
-    if (!u || !v || !w || !rho || !flags || !dst || quantity < 0 || quantity > 4 || axis < 0 || axis > 2
+    if (!u || !v || !w || !rho || !flags || !dst || quantity < 0 || quantity > 5 || axis < 0 || axis > 2
         || block < 1 || n0 < 1 || n1 < 1)
         return cudaErrorInvalidValue;
     const int nNormal = axis == 0 ? dims.nx : axis == 1 ? dims.ny : dims.nz;
@@ -763,6 +893,20 @@ cudaError_t launchSliceBlocks(const float* u, const float* v, const float* w,
         return cudaErrorInvalidValue;
     sliceBlocksKernel<<<blocksFor(static_cast<long long>(n0) * n1), kBlock, 0, stream>>>(
         u, v, w, rho, flags, dims, quantity, axis, index, block, n0, n1, scales, dst);
+    return cudaGetLastError();
+}
+
+cudaError_t launchVolumeBlocks(const float* u, const float* v, const float* w,
+                               const std::uint8_t* flags, GridDims dims, int block,
+                               GridDims out, VolumeScales scales, std::uint16_t* dst,
+                               cudaStream_t stream) {
+    // ---- cheap guards: the block grid must lie inside the cell grid ----
+    if (!u || !v || !w || !flags || !dst || block < 1 || out.nx < 1 || out.ny < 1 || out.nz < 1
+        || static_cast<long long>(out.nx) * block > dims.nx || static_cast<long long>(out.ny) * block > dims.ny
+        || static_cast<long long>(out.nz) * block > dims.nz)
+        return cudaErrorInvalidValue;
+    volumeBlocksKernel<<<blocksFor(out.cellCount()), kBlock, 0, stream>>>(u, v, w, flags, dims, block, out,
+                                                                         scales, dst);
     return cudaGetLastError();
 }
 

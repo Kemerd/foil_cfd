@@ -355,6 +355,8 @@ struct foilcfd_sim {
     std::size_t gatherCap = 0;
     std::uint16_t* dSlice = nullptr;     ///< foilcfd_read_slice staging (binary16 pixels).
     std::size_t sliceCap = 0;
+    std::uint16_t* dVolume = nullptr;    ///< foilcfd_read_volume staging (five binary16 planes).
+    std::size_t volumeCap = 0;
 
     // ---- motion over time ----
     std::vector<lib::OwnerMotion> hMotion; ///< Host copy of dMotion.
@@ -422,6 +424,7 @@ struct foilcfd_sim {
         cudaFree(dLoads); dLoads = nullptr;
         cudaFree(dGather); dGather = nullptr; gatherCap = 0;
         cudaFree(dSlice); dSlice = nullptr; sliceCap = 0;
+        cudaFree(dVolume); dVolume = nullptr; volumeCap = 0;
         if (stream) { cudaStreamDestroy(stream); stream = nullptr; }
         built = false;
     }
@@ -2845,9 +2848,9 @@ FOILCFD_API foilcfd_status foilcfd_read_slice(foilcfd_sim* sim, std::int32_t qua
         // ---- the request: every number a viewer sends is checked here ----
         if (!sim->built) raise(FOILCFD_ERR_STATE, "no slice before the first step");
         if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
-        if (quantity < FOILCFD_SLICE_SPEED || quantity > FOILCFD_SLICE_VELOCITY_B)
+        if (quantity < FOILCFD_SLICE_SPEED || quantity > FOILCFD_SLICE_Q)
             raise(FOILCFD_ERR_INVALID_ARGUMENT,
-                  "quantity must be speed (0), pressure (1), vorticity (2), velocity_a (3) or velocity_b (4)");
+                  "quantity must be speed (0), pressure (1), vorticity (2), velocity_a (3), velocity_b (4) or q (5)");
         if (axis < 0 || axis > 2) raise(FOILCFD_ERR_INVALID_ARGUMENT, "axis must be 0 (x), 1 (y) or 2 (z)");
         const int nNormal = axis == 0 ? sim->dims.nx : axis == 1 ? sim->dims.ny : sim->dims.nz;
         if (index < 0 || index >= nNormal)
@@ -2875,6 +2878,9 @@ FOILCFD_API foilcfd_status foilcfd_read_slice(foilcfd_sim* sim, std::int32_t qua
         scales.velocity = static_cast<float>(c);
         scales.pressure = static_cast<float>(sim->cfg.air_density_kgm3 * c * c / 3.0);
         scales.vorticity = static_cast<float>(1.0 / static_cast<double>(sim->sc.dt));
+        // ---- Q in lattice units is per step squared: (c / U_ref)^2 turns it into
+        //      Q / rate^2 with rate = U_ref / dx ----
+        scales.q = sim->uRef > 0.0 ? static_cast<float>((c / sim->uRef) * (c / sim->uRef)) : 0.0f;
         const DeviceVelocityField v = sim->solver->velocityField();
         cudaCheck(lib::launchSliceBlocks(v.u, v.v, v.w, sim->solver->deviceRho(), sim->dFlags, sim->dims, quantity,
                                          axis, index, block, n0, n1, scales, sim->dSlice, sim->stream),
@@ -2883,6 +2889,50 @@ FOILCFD_API foilcfd_status foilcfd_read_slice(foilcfd_sim* sim, std::int32_t qua
                   "slice readback");
         cudaCheck(cudaStreamSynchronize(sim->stream), "slice");
         if (out_dims) { out_dims[0] = n0; out_dims[1] = n1; }
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_read_volume(foilcfd_sim* sim, std::int32_t block, std::uint16_t* out,
+                                               size_t out_count, std::int32_t out_dims[3], double* out_rate_s) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        // ---- the request: every number a viewer sends is checked here ----
+        if (!sim->built) raise(FOILCFD_ERR_STATE, "no volume before the first step");
+        if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
+        const int smallest = std::min({sim->dims.nx, sim->dims.ny, sim->dims.nz});
+        if (block < 1 || block > 64 || block > smallest)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "block must be 1 to 64 and at most the smallest grid dimension");
+        // ---- the block grid and its five planes ----
+        const GridDims od{sim->dims.nx / block, sim->dims.ny / block, sim->dims.nz / block};
+        const auto blocks = static_cast<std::size_t>(od.cellCount());
+        const std::size_t n = 5 * blocks;
+        if (out_count < n)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "out holds " + std::to_string(out_count) + " values, the volume needs "
+                                                    + std::to_string(n));
+        // ---- one staging buffer, grown on demand and kept for the next frame ----
+        if (sim->volumeCap < n) {
+            cudaFree(sim->dVolume); sim->dVolume = nullptr; sim->volumeCap = 0;
+            devAlloc(&sim->dVolume, n, "volume staging");
+            sim->volumeCap = n;
+        }
+        // ---- SI factors applied on the device (as foilcfd_read_slice) ----
+        const double c = static_cast<double>(sim->sc.dx) / static_cast<double>(sim->sc.dt);
+        lib::VolumeScales scales;
+        scales.velocity = static_cast<float>(c);
+        scales.q = sim->uRef > 0.0 ? static_cast<float>((c / sim->uRef) * (c / sim->uRef)) : 0.0f;
+        scales.vorticity = static_cast<float>(1.0 / static_cast<double>(sim->sc.dt));
+        const DeviceVelocityField v = sim->solver->velocityField();
+        cudaCheck(lib::launchVolumeBlocks(v.u, v.v, v.w, sim->dFlags, sim->dims, block, od, scales, sim->dVolume,
+                                          sim->stream),
+                  "volume");
+        cudaCheck(cudaMemcpyAsync(out, sim->dVolume, n * sizeof(std::uint16_t), cudaMemcpyDeviceToHost, sim->stream),
+                  "volume readback");
+        cudaCheck(cudaStreamSynchronize(sim->stream), "volume");
+        if (out_dims) { out_dims[0] = od.nx; out_dims[1] = od.ny; out_dims[2] = od.nz; }
+        // ---- the rate from the configured cell edge in double (as foilcfd_info's
+        //      cell_size_m), so a viewer's own reference_speed_ms / cell_size_m
+        //      is the same number to the last bit it can compare ----
+        if (out_rate_s) *out_rate_s = sim->cfg.cell_size_m > 0.0 ? sim->uRef / sim->cfg.cell_size_m : 0.0;
     });
 }
 

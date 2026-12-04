@@ -3,8 +3,10 @@
  * @brief The live frame stream (docs/LIVE.md, "FLV1"): the envelope every
  *        message travels in, the hello a viewer reads first, and the frame
  *        that carries one plane of the flow, the bodies' loads, the rotors
- *        and the per-triangle surface pressure. foilcfd_live writes a stream
- *        of them; foilcfd_run writes the newest one to a preview file.
+ *        and the per-triangle surface pressure, and (on request) the whole
+ *        flow downsampled into a volume. foilcfd_live writes a stream of
+ *        them; foilcfd_run writes the newest one to a preview file (never
+ *        with a volume).
  *
  * FoilCFD - PolyForm Noncommercial 1.0.0 - see LICENSE
  *
@@ -69,6 +71,28 @@ constexpr std::uint32_t kFlagPreview = 4u; ///< Written by foilcfd_run's preview
 /// plane, each n0 * n1 binary16 padded to 8 bytes: the flow a viewer moves
 /// its tracers in (docs/LIVE.md, "Velocity planes").
 constexpr std::uint32_t kFlagVelocity = 8u;
+/// The downsampled volume follows the bodies (docs/LIVE.md, "Volume"): a
+/// 64-byte block header, then five planes of binary16 (u, v, w [m/s],
+/// Q / rate^2, |omega| [1/s]), each padded to 8 bytes. It sits after
+/// everything an older reader knows, so a reader that predates it reads the
+/// rest of the frame exactly as before and never meets the volume.
+constexpr std::uint32_t kFlagVolume = 16u;
+
+/// Bytes of the volume block's header.
+constexpr std::size_t kVolumeHeaderBytes = 64;
+/// Planes the volume carries (u, v, w, Q / rate^2, |omega|).
+constexpr std::uint32_t kVolumePlanes = 5;
+/// Most blocks a volume may hold: five binary16 planes of 2^19 blocks are
+/// 5 MiB, which a loopback socket and a viewer's upload carry many times a
+/// second.
+constexpr std::size_t kVolumeMaxBlocks = 524288;
+/// Most blocks as a cube (96^3). Below kVolumeMaxBlocks' bound it never binds
+/// today; it is kept so the two limits the viewer was promised are both
+/// written down where they are enforced.
+constexpr std::size_t kVolumeMaxCube = 96u * 96u * 96u;
+/// Shortest wall time between two frames that carry the volume [s]: the
+/// frames between carry none (flag 16 clear), so a fast stream stays light.
+constexpr double kVolumeMinIntervalS = 0.1;
 
 /// Body record flags.
 constexpr std::uint32_t kBodyRotor = 1u;    ///< Thrust, torque, power, omega and angle are filled.
@@ -109,11 +133,48 @@ struct Slice {
     int maxPixels = 256;                ///< Longest side asked for.
     bool velocity = false;              ///< Also send the two in-plane velocity planes.
     bool shear = false;                 ///< Also send each triangle's wall shear (kBodyShear).
+    bool volume = false;                ///< Send the downsampled volume (kFlagVolume) when it is due.
+    int volumeStride = 1;               ///< Cells per volume block edge in effect (placeVolume).
 };
 
 /// @brief Name of a slice quantity ("speed", "pressure", "vorticity").
 inline const char* quantityName(int q) {
-    return q == FOILCFD_SLICE_PRESSURE ? "pressure" : q == FOILCFD_SLICE_VORTICITY ? "vorticity" : "speed";
+    return q == FOILCFD_SLICE_PRESSURE    ? "pressure"
+           : q == FOILCFD_SLICE_VORTICITY ? "vorticity"
+           : q == FOILCFD_SLICE_Q         ? "q"
+                                          : "speed";
+}
+
+/// @brief The rate Q is normalised by (FOILCFD_SLICE_Q, the volume's plane 3):
+/// the reference speed over the cell edge [1/s].
+inline double qRate(const foilcfd_info& info) {
+    return info.cell_size_m > 0.0 ? info.reference_speed_ms / info.cell_size_m : 0.0;
+}
+
+/// @brief The finest volume stride the budget allows: the smallest s whose
+/// block grid floor(n / s) holds at most kVolumeMaxBlocks blocks (and
+/// kVolumeMaxCube), clamped to 1 .. 64 and to the smallest grid dimension.
+inline int volumeStrideFloor(const foilcfd_info& info) {
+    const int smallest = std::max(1, std::min({info.nx, info.ny, info.nz}));
+    const int top = std::min(64, smallest);
+    for (int s = 1; s < top; ++s) {
+        const std::size_t blocks = static_cast<std::size_t>(info.nx / s) * static_cast<std::size_t>(info.ny / s)
+                                   * static_cast<std::size_t>(info.nz / s);
+        if (blocks <= kVolumeMaxBlocks && blocks <= kVolumeMaxCube) return s;
+    }
+    return top;
+}
+
+/// @brief Fix the volume stride of @p s from a request: 0 asks for the
+/// finest the budget allows; a stride finer than that is raised to it.
+/// @return True when the request was raised (or clamped), so the
+///         acknowledgement can say so.
+inline bool placeVolume(Slice& s, const foilcfd_info& info, int requested) {
+    const int floorS = volumeStrideFloor(info);
+    const int top = std::min(64, std::max(1, std::min({info.nx, info.ny, info.nz})));
+    const int want = requested <= 0 ? floorS : requested;
+    s.volumeStride = std::clamp(std::max(want, floorS), 1, top);
+    return requested > 0 && s.volumeStride != requested;
 }
 
 /// @brief Cells of the grid along @p axis.
@@ -225,6 +286,7 @@ struct FrameStats {
     std::uint32_t flags = 0;  ///< kFlag*.
     std::uint32_t index = 0;  ///< Frame number.
     std::uint32_t dropped = 0;///< Frames replaced before they were written, so far.
+    bool volume = false;      ///< This frame carries the volume (Slice::volume on and the volume due).
 };
 
 /// @brief Build one frame payload into @p out (cleared first): read the
@@ -233,10 +295,26 @@ struct FrameStats {
 /// @param slice    In: the request (index, block, quantity); out: n0, n1.
 /// @param pixels   Scratch for the slice's binary16 values.
 /// @param surfaces One per STL body whose pressure is wanted (may be empty).
+/// @param volume   Scratch for the volume's five planes: the volume block is
+///                 appended (kFlagVolume) only when st.volume and slice.volume
+///                 are both set and this is given; null never carries one
+///                 (foilcfd_run's preview).
 inline void buildFrame(foilcfd_sim* sim, const CaseSpec& cs, const foilcfd_info& info, Slice& slice,
                        std::vector<std::uint16_t>& pixels, std::vector<Surface>& surfaces, const FrameStats& st,
-                       std::string& out) {
+                       std::string& out, std::vector<std::uint16_t>* volume = nullptr) {
     out.clear();
+    // ---- the volume, read first so every part of the frame is visibly the
+    //      same step's (nothing steps in between; the order only says so) ----
+    const bool withVolume = volume && st.volume && slice.volume;
+    std::int32_t vdims[3] = {0, 0, 0};
+    double rate = 0.0;
+    if (withVolume) {
+        const int b = std::max(1, slice.volumeStride);
+        const std::size_t blocks = static_cast<std::size_t>(info.nx / b) * static_cast<std::size_t>(info.ny / b)
+                                   * static_cast<std::size_t>(info.nz / b);
+        volume->resize(kVolumePlanes * blocks);
+        check(foilcfd_read_volume(sim, b, volume->data(), volume->size(), vdims, &rate), sim, "volume");
+    }
     // ---- the plane, reduced on the device ----
     const int na = slice.axis == 0 ? info.ny : info.nx;
     const int nb = slice.axis == 2 ? info.ny : info.nz;
@@ -281,7 +359,8 @@ inline void buildFrame(foilcfd_sim* sim, const CaseSpec& cs, const foilcfd_info&
     put<double>(out, st.stepsPerS);
     put<double>(out, st.framesPerS);
     put<double>(out, st.inflowMs);
-    put<std::uint32_t>(out, st.flags | (now.ramping ? kFlagRamping : 0u) | (slice.velocity ? kFlagVelocity : 0u));
+    put<std::uint32_t>(out, st.flags | (now.ramping ? kFlagRamping : 0u) | (slice.velocity ? kFlagVelocity : 0u)
+                                | (withVolume ? kFlagVolume : 0u));
     put<std::uint32_t>(out, static_cast<std::uint32_t>(cs.specs.size()));
     put<std::uint32_t>(out, static_cast<std::uint32_t>(slice.axis));
     put<std::uint32_t>(out, static_cast<std::uint32_t>(slice.quantity));
@@ -367,6 +446,25 @@ inline void buildFrame(foilcfd_sim* sim, const CaseSpec& cs, const foilcfd_info&
         }
         pad8(out);
     }
+
+    // ---- the volume (kFlagVolume), after everything an older reader knows:
+    //      a 64-byte header, then the five planes, each padded to 8 bytes ----
+    if (withVolume) {
+        put<std::uint32_t>(out, static_cast<std::uint32_t>(vdims[0]));
+        put<std::uint32_t>(out, static_cast<std::uint32_t>(vdims[1]));
+        put<std::uint32_t>(out, static_cast<std::uint32_t>(vdims[2]));
+        put<std::uint32_t>(out, static_cast<std::uint32_t>(slice.volumeStride));
+        put<double>(out, info.cell_size_m * slice.volumeStride);
+        for (int k = 0; k < 3; ++k) put<double>(out, cs.cfg.domain_origin_m[k]);
+        put<double>(out, rate);
+        put<std::uint32_t>(out, kVolumePlanes);
+        put<std::uint32_t>(out, 0);
+        const std::size_t blocks = volume->size() / kVolumePlanes;
+        for (std::uint32_t p = 0; p < kVolumePlanes; ++p) {
+            out.append(reinterpret_cast<const char*>(volume->data() + p * blocks), blocks * sizeof(std::uint16_t));
+            pad8(out);
+        }
+    }
 }
 
 /// @brief The hello: what a viewer needs before the first frame, as JSON.
@@ -391,6 +489,9 @@ inline std::string helloJson(const CaseSpec& cs, const foilcfd_info& info, const
     h.set("time_step_s", Value::number(info.time_step_s));
     h.set("reference_speed_ms", Value::number(info.reference_speed_ms));
     h.set("density_kgm3", Value::number(cs.cfg.air_density_kgm3));
+    // ---- the rate Q is normalised by: the Q plane and the volume's plane 3
+    //      are Q / q_rate_s^2 ----
+    h.set("q_rate_s", Value::number(qRate(info)));
     h.set("inflow_max_ms", Value::number(cs.inflowLen));
     // ---- bodies: name, triangles carried, rotor and its top speed ----
     Value bodies = Value::array();
@@ -425,6 +526,11 @@ inline std::string helloJson(const CaseSpec& cs, const foilcfd_info& info, const
     s.set("velocity", Value::boolean(slice.velocity));
     s.set("shear", Value::boolean(slice.shear));
     h.set("slice", std::move(s));
+    // ---- the volume: whether frames carry it and its stride in effect ----
+    Value vol = Value::object();
+    vol.set("on", Value::boolean(slice.volume));
+    vol.set("stride", Value::number(slice.volumeStride));
+    h.set("volume", std::move(vol));
     return foilcfd::json::dump(h, 0);
 }
 
