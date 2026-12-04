@@ -139,6 +139,7 @@ One JSON object (UTF-8):
 | `bodies` | one object per body, in case order: `name`, `model` (`"stl"`, `"disk"` or `"line"`), `triangles` (pressure values each frame carries, 0 for none), `rotor`; a rotor adds `omega_max_rads`, `rpm_max` (the speed the case built for: a command cannot pass it), `axis`, `point_m` (world frame) and `speed_settable` (false for a disk) |
 | `slice` | the first plane: `axis` (`"x"`, `"y"` or `"z"`), `quantity`, `position_m` (tunnel frame), `max_pixels`, `velocity` (whether frames carry velocity planes), `shear` (whether bodies carry wall shear) |
 | `volume` | `on` (whether frames carry the volume) and `stride` (cells per block edge it is, or would be, sent at) |
+| `pace` | 0: the run starts as fast as the card goes. Its presence says the tool takes `pace` (see "Pace"); an older tool has no such key and refuses the command |
 
 ### Frame (kind 2)
 
@@ -332,11 +333,34 @@ One per line, words separated by spaces. Each is answered by an event.
 | `shear <on\|off>` | Send each triangle's wall shear after its pressure or not (flag 4 on the body records). |
 | `volume on [stride]` | Send the downsampled volume (flag 16) from now on, at most every 0.1 s. No stride, or 0: the finest the budget allows; a finer one is raised to it and the `ack` names the stride in effect. |
 | `volume off` | Stop sending the volume. |
+| `pace max` / `pace <x>` | Hold the solver to `x` simulated seconds per real second (slow motion), or let it run as fast as the card goes (`max`, the start of every run). `x` above 0; outside 1e-6 to 1000 it is clamped and the `ack` says so. See "Pace". |
 | `fps <n>` | Frames per second to aim at, 1 to 60. |
 | `pixels <n>` | Longest side of the plane, 32 to 1024. |
 | `quit` | Stop: exit 0. |
 
 Anything else is refused with an `error` event naming the commands.
+
+### Pace
+
+`pace <x>` holds the run to `x` simulated seconds per real second: `pace
+0.001` shows a millisecond of flow each second, so a 6000 rpm rotor turns
+at 6 rpm of real motion and its blades crawl through their own wake. The
+solver earns `x` simulated seconds for every real second and steps only
+what it has earned, in whole lattice steps; the frames keep their rate
+(`fps`), so a stretch with no step to take sends the same state again and
+a viewer that eases by simulated time stays smooth. A run held up (a busy
+card, a slow viewer) owes at most a quarter of a real second of its pace
+and never bursts ahead to catch up. A pace the card cannot reach runs as
+fast as the card goes. `pause` still stops stepping and `resume` starts the
+pace's account again from nothing; `pace max` lets the run go.
+
+While paced, a frame's `steps_per_s` is the rate the run is held to (at
+most the card's own), so `steps_per_s x time_step_s` is the simulated
+seconds per real second the viewer sees. `sim_time_s` is the simulated time
+of the state the frame carries.
+
+A tool from before `pace` has no `pace` key in its hello and answers the
+command with an `error` event: such a run goes as fast as the card goes.
 
 ## Preview file
 

@@ -145,6 +145,56 @@ inline const char* quantityName(int q) {
                                           : "speed";
 }
 
+/**
+ * @brief The pace's account (docs/LIVE.md, "Pace"): simulated seconds a paced
+ *        run has earned at its pace and not yet stepped.
+ *
+ * Every real second earns `pace` simulated seconds; the solver steps only the
+ * whole lattice steps earned. What a stall leaves owed is capped at
+ * `catchUpS` real seconds of the pace (plus one step, so a pace slower than
+ * one step a frame still steps), so a run held up never bursts ahead.
+ * Pure: the caller hands in the clock.
+ */
+struct PaceClock {
+    double owed = 0.0;  ///< Simulated seconds earned and not yet stepped.
+    double at = 0.0;    ///< The real time [s] the account was last topped up.
+
+    /// @brief Start the account over at real time @p now (a new pace, a resume).
+    void reset(double now) {
+        owed = 0.0;
+        at = now;
+    }
+
+    /**
+     * @brief Top the account up to real time @p now and say how many whole
+     *        steps it holds.
+     * @param now      real time [s] (a clock that went back earns nothing)
+     * @param pace     simulated seconds per real second (> 0)
+     * @param dt       one lattice step [s] (> 0)
+     * @param catchUpS the most real seconds of pace the account may owe
+     * @return whole steps earned (0 when the inputs are not usable)
+     */
+    std::int64_t earn(double now, double pace, double dt, double catchUpS) {
+        if (!(pace > 0.0) || !(dt > 0.0) || !std::isfinite(pace) || !std::isfinite(dt) || !std::isfinite(now)) return 0;
+        const double since = std::isfinite(at) ? std::max(0.0, now - at) : 0.0;
+        owed = std::min(owed + pace * since, pace * std::max(0.0, catchUpS) + dt);
+        at = now;
+        const double steps = std::floor(owed / dt);
+        return steps >= 1.0 ? static_cast<std::int64_t>(std::min(steps, 1e15)) : 0;
+    }
+
+    /// @brief Take @p steps lattice steps of @p dt off the account.
+    void spend(std::int64_t steps, double dt) {
+        if (steps > 0 && dt > 0.0) owed = std::max(0.0, owed - static_cast<double>(steps) * dt);
+    }
+
+    /// @brief Real seconds until the next whole step is earned at @p pace.
+    double untilStep(double pace, double dt) const {
+        if (!(pace > 0.0) || !(dt > 0.0)) return 0.0;
+        return std::max(0.0, (dt - owed) / pace);
+    }
+};
+
 /// @brief The rate Q is normalised by (FOILCFD_SLICE_Q, the volume's plane 3):
 /// the reference speed over the cell edge [1/s].
 inline double qRate(const foilcfd_info& info) {
@@ -492,6 +542,10 @@ inline std::string helloJson(const CaseSpec& cs, const foilcfd_info& info, const
     // ---- the rate Q is normalised by: the Q plane and the volume's plane 3
     //      are Q / q_rate_s^2 ----
     h.set("q_rate_s", Value::number(qRate(info)));
+    // ---- the solver's pace (docs/LIVE.md, "Pace"): 0 runs as fast as the
+    //      card goes, which every run starts at; the key's presence says this
+    //      build takes the `pace` command at all ----
+    h.set("pace", Value::number(0.0));
     h.set("inflow_max_ms", Value::number(cs.inflowLen));
     // ---- bodies: name, triangles carried, rotor and its top speed ----
     Value bodies = Value::array();
