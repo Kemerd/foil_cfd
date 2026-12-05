@@ -839,7 +839,9 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
     std::uint32_t droppedSeen = 0;
     double nextFrame = nowS();
     double lastLog = nowS();
-    std::int64_t chunk = 4;        // grows from the measured rate
+    std::int64_t chunk = 4;        // grows from the last call's time (nextChunk)
+    std::int64_t lastChunk = 0;    // steps of the last foilcfd_step call
+    double lastTookS = 0.0;        // wall time that call took [s]
     // ---- the pace's account: simulated seconds earned at rs.pace and not yet
     //      stepped (live_frames.h PaceClock) ----
     foilcfd::live::PaceClock pace;
@@ -912,7 +914,11 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
         // ---- one chunk, sized so it lasts about a frame (never past kMaxChunkS) ----
         const double interval = std::max(congestion / rs.fps, captureS / kCaptureShare);
         const double target = std::min(interval, kMaxChunkS);
-        if (stepsPerS > 0.0) chunk = std::clamp<std::int64_t>(std::llround(stepsPerS * target), 1, 200000);
+        // ---- from the last call's own length and time, never from the
+        //      smoothed rate rounded: a call's fixed part (the loads and the
+        //      armed surfaces, measured at its end) once held the chunk at 3
+        //      steps where 44 filled the target (live_frames.h nextChunk) ----
+        if (lastChunk > 0) chunk = nextChunk(lastChunk, lastTookS, target);
         const double dtS = rs.info.time_step_s;
 
         // ---- the pace: the steps this much real time has earned. None yet:
@@ -955,6 +961,8 @@ int runLive(const Options& opt, const CaseSpec& cs, Outbox& out, Inbox& in) {
         }
         check(s, sim, "step");
         const double took = nowS() - t0;
+        lastChunk = chunk;
+        lastTookS = took;
         if (took > 0.0) {
             const double inst = static_cast<double>(chunk) / took;
             stepsPerS = stepsPerS > 0.0 ? stepsPerS + 0.2 * (inst - stepsPerS) : inst;

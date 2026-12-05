@@ -200,6 +200,15 @@ struct Body {
     bool   surfaceArmed = false;     ///< Sampled at the end of every foilcfd_step.
     std::int64_t surfaceStep = -1;   ///< Step the pair in dTriForce(Pre) belongs to.
     lib::TriGridView grid;           ///< Device view (tris = dTris).
+    // ---- a still body's wall links, each with its triangle: searched once
+    //      and walked by every snapshot after (buildSurfaceLinks). A rotor
+    //      keeps none: its links map through an angle that moves every step.
+    lib::SurfaceLink* dLinks = nullptr;  ///< The list (device), linkCap entries.
+    long long linkCap = 0;               ///< Entries dLinks holds room for.
+    long long linkCount = 0;             ///< Entries in use.
+    unsigned long long linkMiss = 0;     ///< Links with no triangle in reach.
+    bool   linksValid = false;           ///< The list matches the present flags.
+    unsigned long long* dLinkCounters = nullptr; ///< Two counters of the list's build.
 
     // ---- rotor model (kModelDisk / kModelLine): inputs -------------------
     // A model body has no triangles; axisW, pointW and omega above hold its
@@ -406,6 +415,10 @@ struct foilcfd_sim {
             cudaFree(b.dTriForce);  b.dTriForce = nullptr;
             cudaFree(b.dTriForcePre); b.dTriForcePre = nullptr;
             cudaFree(b.dMiss); b.dMiss = nullptr;
+            cudaFree(b.dLinks); b.dLinks = nullptr;
+            cudaFree(b.dLinkCounters); b.dLinkCounters = nullptr;
+            b.linkCap = 0; b.linkCount = 0; b.linkMiss = 0;
+            b.linksValid = false;
             b.surfaceArmed = false;
             b.grid = lib::TriGridView{};
             // Rotor-model buffers (none for an STL body).
@@ -1755,6 +1768,19 @@ void build(foilcfd_sim* sim) {
     sim->built = true;
 }
 
+/// Cells a still body's box is grown by when asking whether a rotor's swept
+/// box reaches its wall links: a link's fluid cell is one cell from the
+/// body's solid, and the box already carries a cell of margin (clampBox);
+/// the second cell is slack.
+constexpr int kLinkReachCells = 2;
+
+/// @brief True when box @p a grown by @p pad cells on every side overlaps
+/// box @p b (both half-open, as CellBox is).
+bool boxesWithin(const lib::CellBox& a, const lib::CellBox& b, int pad) {
+    return a.x0 - pad < b.x1 && b.x0 < a.x1 + pad && a.y0 - pad < b.y1 && b.y0 < a.y1 + pad
+        && a.z0 - pad < b.z1 && b.z0 < a.z1 + pad;
+}
+
 /// @brief Re-voxelize every rotor at its current angle and swap the flags.
 void revoxelize(foilcfd_sim* sim) {
     const auto ncz = static_cast<std::size_t>(sim->dims.cellCount());
@@ -1772,6 +1798,19 @@ void revoxelize(foilcfd_sim* sim) {
         raise(FOILCFD_ERR_CUDA, "rotor geometry swap failed: " + err);
     if (sim->wallModel) wallRebuildRegion(sim); // the rotor's wall cells moved
     sim->slipDirty = true; // new wall cells need their velocity
+    // A still body's link list stands on the flags it was read from. A rotor
+    // only ever turns plain fluid inside its swept box into its own solid
+    // (launchStampOwner), and a still body's links start from fluid cells
+    // within a cell of its box: the list of a body a swept box reaches is
+    // searched again at its next snapshot, every other body's stands.
+    for (Body& still : sim->bodies) {
+        if (still.rotor || !still.linksValid) continue;
+        for (const Body& r : sim->bodies) {
+            if (!r.rotor || !boxesWithin(still.box, r.box, kLinkReachCells)) continue;
+            still.linksValid = false;
+            break;
+        }
+    }
 }
 
 /// @brief Momentum-exchange reduction of every owner on the current
@@ -1954,11 +1993,87 @@ void buildTriGrid(foilcfd_sim* sim, Body& b) {
     g.ids = b.dGridIds;
 }
 
+/// @brief Search a still body's wall links for their triangles, once per
+/// geometry: the list every later snapshot of the body walks.
+///
+/// The search is what made a snapshot dear (body_kernels.cu, "Per-triangle
+/// surface forces"): on the host application's propeller stand, eleven
+/// parts of 15,764 triangles under 10 mm cells, two snapshots of every part
+/// took 40 to 50 ms of each foilcfd_step call beside 0.09 ms a step. Which
+/// triangle a link loads depends on the flags and the placed triangles
+/// alone, so it is found here once, with the snapshot's own arithmetic, and
+/// kept until a rotor's re-voxelization reaches the body (revoxelize).
+/// Synchronizes twice (the count, then the counters): once per geometry.
+void buildSurfaceLinks(foilcfd_sim* sim, std::size_t bi) {
+    Body& b = sim->bodies[bi];
+    if (b.linksValid) return;
+    if (b.rotor) raise(FOILCFD_ERR_INTERNAL, "a rotor keeps no link list");
+    if (!b.dLinkCounters) devAlloc(&b.dLinkCounters, 2, "surface link counters");
+    const auto owner = static_cast<std::uint8_t>(bi + 1);
+    // ---- how many links: the list is sized before it is filled ----
+    cudaCheck(lib::launchCountSurfaceLinks(sim->solver->latticeView(), sim->dOwner, sim->periodicZ, owner,
+                                           b.dLinkCounters, sim->stream),
+              "surface link count");
+    unsigned long long counted = 0;
+    cudaCheck(cudaMemcpyAsync(&counted, b.dLinkCounters, sizeof counted, cudaMemcpyDeviceToHost, sim->stream),
+              "surface link count");
+    cudaCheck(cudaStreamSynchronize(sim->stream), "surface link count");
+    // 18 links a cell at most; a count past that is not a count.
+    if (counted > 18ULL * static_cast<unsigned long long>(sim->dims.cellCount()))
+        raise(FOILCFD_ERR_INTERNAL, "the surface link count is out of range");
+    const auto n = static_cast<long long>(counted);
+    b.linkCount = 0;
+    b.linkMiss = 0;
+    if (n > b.linkCap) {
+        // Room to spare, so a list a rotor keeps changing by a few links is
+        // not allocated again at every search.
+        cudaFree(b.dLinks);
+        b.dLinks = nullptr;
+        b.linkCap = 0;
+        const long long cap = n + n / 4 + 64;
+        devAlloc(&b.dLinks, static_cast<std::size_t>(cap), "surface link list");
+        b.linkCap = cap;
+    }
+    if (n > 0) {
+        // ---- the search, with the map a snapshot of a still body uses: no
+        //      rotation, the pivot the body was built with ----
+        lib::RigidMap back;
+        for (int k = 0; k < 3; ++k) back.pivot[k] = static_cast<float>(b.pointL[k]);
+        cudaCheck(lib::launchMapSurfaceLinks(sim->solver->latticeView(), sim->dOwner, sim->periodicZ, owner,
+                                             back, b.grid, b.dLinks, b.linkCap, b.dLinkCounters, sim->stream),
+                  "surface link search");
+        unsigned long long got[2] = {0, 0};
+        cudaCheck(cudaMemcpyAsync(got, b.dLinkCounters, sizeof got, cudaMemcpyDeviceToHost, sim->stream),
+                  "surface link search");
+        cudaCheck(cudaStreamSynchronize(sim->stream), "surface link search");
+        // Both passes read the same flags: a different count is a fault here.
+        if (got[0] != counted)
+            raise(FOILCFD_ERR_INTERNAL, "the surface link list changed size while it was filled");
+        b.linkMiss = got[1];
+    }
+    b.linkCount = n;
+    b.linksValid = true;
+}
+
 /// @brief One surface-force snapshot of body @p bi on the current
 /// populations into @p out (zeroed by the wrapper), links taken back to the
-/// placed pose by the body's current angle.
+/// placed pose by the body's current angle. A still body walks its link
+/// list (buildSurfaceLinks) and leaves @p miss alone: its count of links
+/// without a triangle is the list's (Body::linkMiss).
 void surfaceSnapshot(foilcfd_sim* sim, std::size_t bi, float* out, unsigned long long* miss) {
     Body& b = sim->bodies[bi];
+    if (!b.rotor) {
+        buildSurfaceLinks(sim, bi);
+        const bool uwS = sim->moving, utS = sim->wallModel;
+        cudaCheck(lib::launchLinkForces(sim->solver->latticeView(),
+                                        uwS ? sim->dUw[0] : nullptr, uwS ? sim->dUw[1] : nullptr,
+                                        uwS ? sim->dUw[2] : nullptr, utS ? sim->dUt[0] : nullptr,
+                                        utS ? sim->dUt[1] : nullptr, utS ? sim->dUt[2] : nullptr,
+                                        sim->periodicZ, b.dLinks, b.linkCount, out,
+                                        static_cast<std::int64_t>(b.world.size() / 9), sim->stream),
+                  "surface forces");
+        return;
+    }
     lib::RigidMap back;
     if (b.rotor && b.angle != 0.0) {
         const M3 r = axisAngle(b.axisT, -b.angle);
@@ -2709,8 +2824,11 @@ FOILCFD_API foilcfd_status foilcfd_get_surface_forces(foilcfd_sim* sim, std::int
         if (pair)
             cudaCheck(cudaMemcpyAsync(hp.data(), b.dTriForcePre, hp.size() * sizeof(float),
                                       cudaMemcpyDeviceToHost, sim->stream), "surface force readback");
-        cudaCheck(cudaMemcpyAsync(miss, b.dMiss, sizeof(miss), cudaMemcpyDeviceToHost, sim->stream),
-                  "surface force readback");
+        // A rotor's snapshots count their unmapped links on the device; a
+        // still body's count is its link list's.
+        if (b.rotor)
+            cudaCheck(cudaMemcpyAsync(miss, b.dMiss, sizeof(miss), cudaMemcpyDeviceToHost, sim->stream),
+                      "surface force readback");
         cudaCheck(cudaStreamSynchronize(sim->stream), "surface forces");
         if (pair)
             for (std::size_t i = 0; i < h.size(); ++i) h[i] = 0.5f * (h[i] + hp[i]);
@@ -2721,7 +2839,10 @@ FOILCFD_API foilcfd_status foilcfd_get_surface_forces(foilcfd_sim* sim, std::int
             const V3 Fw = mulT(sim->R, F);
             for (int k = 0; k < 3; ++k) out[3 * t + k] = Fw[k];
         }
-        if (unmapped_links) *unmapped_links = static_cast<std::int64_t>(pair ? std::max(miss[0], miss[1]) : miss[1]);
+        if (unmapped_links)
+            *unmapped_links = static_cast<std::int64_t>(!b.rotor ? b.linkMiss
+                                                        : pair   ? std::max(miss[0], miss[1])
+                                                                 : miss[1]);
     });
 }
 

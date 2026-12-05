@@ -865,6 +865,14 @@ FOILCFD_API foilcfd_status foilcfd_get_triangles(foilcfd_sim* sim, int32_t body,
  *        carried (links with no triangle within a few cells; 0 in a sane
  *        run). Split into pressure and shear along each triangle's normal
  *        as docs/SURFACE_LOADS.md describes.
+ *
+ *        What arming costs: a still body's links and their triangles are
+ *        searched once, at the first measurement, and every measurement
+ *        after only walks that list (a fraction of a millisecond per step
+ *        call for a dozen bodies). A rotor's links are searched in both
+ *        measurements of every step call, because they map to its
+ *        triangles through its present angle; a still body within reach of
+ *        a rotor's swept box is searched again after each re-voxelization.
  * @param out_count      Doubles available (>= 3 * triangles).
  * @param unmapped_links Optional: links no triangle was found for.
  */

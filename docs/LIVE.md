@@ -67,10 +67,10 @@ the transport is cut.
 ## Threads
 
 - **Solver thread** (the main one) owns the simulation. It steps in chunks
-  sized from the measured steps/s so a chunk lasts about one frame interval
-  (never more than 0.05 s, so a command waits at most about that long),
-  applies the waiting commands between chunks, and captures a frame when one
-  is due.
+  sized from the last call's own time so a chunk lasts about one frame
+  interval (never more than 0.05 s, so a command waits at most about that
+  long; see "Throughput"), applies the waiting commands between chunks, and
+  captures a frame when one is due.
 - **Writer thread** owns the output. The solver hands it the newest frame
   through one slot: a frame not yet written when the next arrives is
   replaced and counted as dropped, so a slow viewer never stalls the solver.
@@ -84,6 +84,51 @@ the transport is cut.
 
 Frame pacing adapts: when frames are being dropped the interval stretches
 (up to 8 times), and capture never takes more than about 15 % of wall time.
+
+## Throughput
+
+A frame's `steps_per_s` is the steps of the last `foilcfd_step` calls over
+the time those calls took, smoothed. A call costs a part per step and a
+fixed part: at its end the loads of every body and the per-triangle forces
+of every armed surface are measured twice, on its last two steps
+(`foilcfd_get_surface_forces` in `include/foilcfd/foilcfd.h`).
+
+The fixed part is small. A still body's wall links and the triangle each
+one loads are found once, when the surface is armed, and every measurement
+after walks that list; before, every measurement searched the triangles
+again, and on a coarse grid a finely meshed part made each link read every
+triangle of the part. Measured on an RTX 5090 with eleven parts of 15,764
+triangles together (a propeller stand, wall model on):
+
+| grid | per step | fixed part of a call, before | now |
+|---|---|---|---|
+| 92 x 40 x 50, 16 mm | 0.03 ms | 33 ms (43 ms with the card shared) | 0.35 ms |
+| 146 x 64 x 80, 10 mm | 0.09 ms | 40 ms (50 ms with the card shared) | 0.44 ms |
+
+The fixed part sat at the 0.05 s chunk itself, so what those runs made hung
+on what else used the card: 8,100 to 10,400 and 1,350 to 1,720 steps a
+second with the card to themselves, 60 to 80 once anything else drew on it
+(the viewer's own picture is enough), where the chunk stayed at the 4 steps
+it starts from. They now make about 31,000 and 11,400, which is the grid's
+own rate (1 / per step), and 22,000 to 29,000 and 7,200 to 9,700 beside
+other work on the card. A resolved rotor still pays the search in each of
+its two measurements (its links map to its triangles through an angle that
+moves every step), and a still body a rotor's swept box reaches pays it once
+per call in which the rotor was re-voxelized.
+
+The chunk is sized by direction (`nextChunk` in `src/tools/live_frames.h`):
+a call that came in under the target grows the chunk by the ratio of the
+two, and by one step at the least; a call that ran over shrinks it by the
+ratio. It comes to rest at the chunk whose call fills the target whatever
+it started from, so a run held up for a moment (a busy card, a quality
+change in the viewer) finds its rate again. A call dearer than the target
+however short runs one step at a time: commands are still heard after every
+call.
+
+`tests/test_live_throughput.cpp` holds both down (the armed cost of a call
+on three finely meshed spheres, and the chunk rule on a cost model); given a
+case file it prints the same call-cost table for that case and checks
+nothing, which is the way to see where a slow live run's time goes.
 
 ## Transport
 

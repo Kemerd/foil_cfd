@@ -173,6 +173,54 @@ cudaError_t launchSurfaceForces(DeviceLatticeView lattice, const std::uint8_t* o
                                 TriGridView grid, float* out, std::int64_t triangles,
                                 unsigned long long* unmapped, cudaStream_t stream);
 
+/// @brief One wall link of a body and the triangle it loads: the list a
+/// still body's snapshots walk in place of the search (launchLinkForces).
+struct SurfaceLink {
+    long long    cell = 0; ///< The link's fluid cell (unpadded index).
+    std::int32_t tri = -1; ///< Nearest triangle; -1 = none in reach.
+    std::int32_t q = 0;    ///< The link's lattice direction, 1 .. kQ - 1.
+};
+
+/// @brief Count the wall links of @p owner (every fluid cell's directions
+/// into one of its solid cells) on the lattice's present flags.
+/// @param count One device counter, zeroed here.
+cudaError_t launchCountSurfaceLinks(DeviceLatticeView lattice, const std::uint8_t* ownerMap,
+                                    bool periodicZ, std::uint8_t owner, unsigned long long* count,
+                                    cudaStream_t stream);
+
+/// @brief Search every wall link of @p owner once and write the list
+/// launchLinkForces walks: the link's cell and direction with the triangle
+/// launchSurfaceForces would add it to (the same midpoint through @p back,
+/// the same 27-bucket search, the same tie rule), -1 where none is in reach.
+/// The list's order is the threads' own. Valid for as long as the flags and
+/// the owner field it was read from stand and the body does not turn.
+/// @param links    Device list of @p capacity entries (the count from
+///                 launchCountSurfaceLinks on the same flags).
+/// @param counters Two device counters, zeroed here: [0] links seen (those
+///                 past @p capacity are not written), [1] links without a
+///                 triangle.
+cudaError_t launchMapSurfaceLinks(DeviceLatticeView lattice, const std::uint8_t* ownerMap,
+                                  bool periodicZ, std::uint8_t owner, RigidMap back, TriGridView grid,
+                                  SurfaceLink* links, long long capacity, unsigned long long* counters,
+                                  cudaStream_t stream);
+
+/// @brief Per-triangle force snapshot from a link list: each listed link's
+/// momentum exchange (as launchBodyLoads computes it) added to its triangle,
+/// one thread per link. For a body whose placed pose is its present one (no
+/// rotation back); it gives what launchSurfaceForces gives for that body,
+/// without the search. Forces are lattice units, 3 floats per triangle
+/// (zeroed here, links or none).
+/// @param links     The list launchMapSurfaceLinks wrote (may be null when
+///                  @p count is 0).
+/// @param count     Entries in @p links.
+/// @param triangles The body's triangle count (entries naming a triangle
+///                  outside it are passed over).
+cudaError_t launchLinkForces(DeviceLatticeView lattice, const std::uint16_t* uwx,
+                             const std::uint16_t* uwy, const std::uint16_t* uwz,
+                             const std::uint16_t* utx, const std::uint16_t* uty,
+                             const std::uint16_t* utz, bool periodicZ, const SurfaceLink* links,
+                             long long count, float* out, std::int64_t triangles, cudaStream_t stream);
+
 /// @brief Gather a half-open box of an unpadded float field into a dense
 /// device buffer (x fastest).
 cudaError_t launchGatherBoxF(const float* src, GridDims dims, CellBox box,

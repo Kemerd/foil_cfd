@@ -401,7 +401,159 @@ __global__ void bodyLoadsKernel(const FPop* __restrict__ f,
 // ===========================================================================
 // Per-triangle surface forces: every wall link of one owner goes to the
 // triangle nearest its midpoint, taken back to the placed pose first.
+//
+// The search is the dear part. A bucket is kTriBucket cells wide whatever
+// the mesh, so on a coarse grid a finely meshed part lies whole inside the
+// 27 buckets around any of its links, and one link reads every triangle of
+// the part: a few threads each walk thousands of triangles while the rest
+// of the card waits for them. A still body's links and their triangles are
+// geometry, so they are searched once into a list (mapSurfaceLinksKernel)
+// and every later snapshot only walks the list (linkForcesKernel). A rotor's
+// links map through its present angle, which moves every step, so a rotor
+// keeps the search in its snapshot (surfaceForcesKernel).
 // ===========================================================================
+
+/// @brief The triangle of @p g nearest the point (@p bx, @p by, @p bz)
+/// (lattice cells, placed pose) among the 27 buckets around the point's
+/// bucket; the lowest index wins a tie. -1 when those buckets hold none.
+__device__ int nearestTriangle(const TriGridView& g, float bx, float by, float bz) {
+    const int gx = static_cast<int>(floorf((bx - g.origin[0]) / g.bucket));
+    const int gy = static_cast<int>(floorf((by - g.origin[1]) / g.bucket));
+    const int gz = static_cast<int>(floorf((bz - g.origin[2]) / g.bucket));
+    int best = -1;
+    float bestD = 3.4e38f;
+    for (int dz = -1; dz <= 1; ++dz)
+        for (int dy = -1; dy <= 1; ++dy)
+            for (int dx = -1; dx <= 1; ++dx) {
+                const int cx = gx + dx, cy = gy + dy, cz = gz + dz;
+                if (cx < 0 || cy < 0 || cz < 0 || cx >= g.n[0] || cy >= g.n[1] || cz >= g.n[2])
+                    continue;
+                const long long bkt = cx + static_cast<long long>(g.n[0]) * (cy + static_cast<long long>(g.n[1]) * cz);
+                for (int i = g.start[bkt]; i < g.start[bkt + 1]; ++i) {
+                    const int t = g.ids[i];
+                    const float d = pointTriDist2(g.tris + 9LL * t, bx, by, bz);
+                    if (d < bestD || (d == bestD && t < best)) { bestD = d; best = t; }
+                }
+            }
+    return best;
+}
+
+/// @brief Count one owner's wall links (fluid cell, direction) into
+/// @p count: the size the link list needs before it is filled.
+__global__ void countSurfaceLinksKernel(const std::uint8_t* __restrict__ flagsPad,
+                                        const std::uint8_t* __restrict__ ownerMap,
+                                        GridDims dims, bool periodicZ, std::uint8_t owner,
+                                        unsigned long long* __restrict__ count) {
+    const long long cell = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long ncells = cellsOf(dims);
+    if (cell >= ncells) return;
+    const long long nxny = static_cast<long long>(dims.nx) * dims.ny;
+    if (flagsPad[cell + nxny] != kFluid) return;
+    const int z = static_cast<int>(cell / nxny);
+    const long long rem = cell - static_cast<long long>(z) * nxny;
+    const int y = static_cast<int>(rem / dims.nx);
+    const int x = static_cast<int>(rem - static_cast<long long>(y) * dims.nx);
+    unsigned long long mine = 0;
+    for (int q = 1; q < kQ; ++q) {
+        const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
+                                      dims.nx, dims.ny, dims.nz, periodicZ);
+        if (n < 0 || flagsPad[n + nxny] != kSolid || ownerMap[n] != owner) continue;
+        ++mine;
+    }
+    // One atomic per cell that touches the body, none for the rest of the grid.
+    if (mine > 0) atomicAdd(count, mine);
+}
+
+/// @brief Fill one owner's link list: each wall link with the triangle
+/// nearest its midpoint, found exactly as surfaceForcesKernel finds it (the
+/// same midpoint arithmetic through @p back, the same search). Links past
+/// @p capacity are counted and not written; counters[0] is the links seen,
+/// counters[1] those with no triangle in reach.
+__global__ void mapSurfaceLinksKernel(const std::uint8_t* __restrict__ flagsPad,
+                                      const std::uint8_t* __restrict__ ownerMap,
+                                      GridDims dims, bool periodicZ, std::uint8_t owner,
+                                      RigidMap back, TriGridView g,
+                                      SurfaceLink* __restrict__ links, long long capacity,
+                                      unsigned long long* __restrict__ counters) {
+    const long long cell = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    const long long ncells = cellsOf(dims);
+    if (cell >= ncells) return;
+    const long long nxny = static_cast<long long>(dims.nx) * dims.ny;
+    if (flagsPad[cell + nxny] != kFluid) return;
+    const int z = static_cast<int>(cell / nxny);
+    const long long rem = cell - static_cast<long long>(z) * nxny;
+    const int y = static_cast<int>(rem / dims.nx);
+    const int x = static_cast<int>(rem - static_cast<long long>(y) * dims.nx);
+    for (int q = 1; q < kQ; ++q) {
+        const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
+                                      dims.nx, dims.ny, dims.nz, periodicZ);
+        if (n < 0 || flagsPad[n + nxny] != kSolid || ownerMap[n] != owner) continue;
+        // Link midpoint back to the placed pose: v' = pivot + R (v - pivot),
+        // term for term as surfaceForcesKernel writes it, so the two agree
+        // on the triangle to the last bit.
+        const float mx = x + 0.5f + 0.5f * c_cx[q] - back.pivot[0];
+        const float my = y + 0.5f + 0.5f * c_cy[q] - back.pivot[1];
+        const float mz = z + 0.5f + 0.5f * c_cz[q] - back.pivot[2];
+        const float* r = back.r;
+        const float bx = back.pivot[0] + r[0] * mx + r[1] * my + r[2] * mz;
+        const float by = back.pivot[1] + r[3] * mx + r[4] * my + r[5] * mz;
+        const float bz = back.pivot[2] + r[6] * mx + r[7] * my + r[8] * mz;
+        const int best = nearestTriangle(g, bx, by, bz);
+        if (best < 0) atomicAdd(&counters[1], 1ULL);
+        // A slot of its own for every link; the order is the threads' and
+        // means nothing (the sums it feeds are atomic adds either way).
+        const unsigned long long slot = atomicAdd(&counters[0], 1ULL);
+        if (slot >= static_cast<unsigned long long>(capacity)) continue;
+        SurfaceLink l;
+        l.cell = cell;
+        l.tri = best;
+        l.q = q;
+        links[slot] = l;
+    }
+}
+
+/// @brief One snapshot from a link list: each listed link's momentum
+/// exchange, as surfaceForcesKernel computes it for a body that has not
+/// turned, added to its triangle. One thread per link.
+__global__ void linkForcesKernel(const FPop* __restrict__ f,
+                                 const std::uint16_t* __restrict__ uwx,
+                                 const std::uint16_t* __restrict__ uwy,
+                                 const std::uint16_t* __restrict__ uwz,
+                                 const std::uint16_t* __restrict__ utx,
+                                 const std::uint16_t* __restrict__ uty,
+                                 const std::uint16_t* __restrict__ utz,
+                                 GridDims dims, bool periodicZ,
+                                 const SurfaceLink* __restrict__ links, long long count,
+                                 float* __restrict__ out, long long triangles) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= count) return;
+    const SurfaceLink l = links[i];
+    const long long ncells = cellsOf(dims);
+    // A list entry is only as good as the build that wrote it: an index out
+    // of the grid, a direction out of the lattice or a triangle out of the
+    // body (none in reach is -1) is passed over, never read through.
+    if (l.cell < 0 || l.cell >= ncells || l.q < 1 || l.q >= kQ || l.tri < 0 || l.tri >= triangles) return;
+    const long long nxny = static_cast<long long>(dims.nx) * dims.ny;
+    const long long ncellsPad = static_cast<long long>(dims.nx) * dims.ny * (dims.nz + 2);
+    const int z = static_cast<int>(l.cell / nxny);
+    const long long rem = l.cell - static_cast<long long>(z) * nxny;
+    const int y = static_cast<int>(rem / dims.nx);
+    const int x = static_cast<int>(rem - static_cast<long long>(y) * dims.nx);
+    const long long n = cellIndex(x + c_cx[l.q], y + c_cy[l.q], z + c_cz[l.q],
+                                  dims.nx, dims.ny, dims.nz, periodicZ);
+    if (n < 0) return;
+    float rw = -1.0f; // the cell's density, read when a moving link needs it
+    // The link's own wall velocity and the total the step used.
+    const CellWall w = linkWall(f, ncellsPad, l.cell + nxny, l.cell, n, uwx, uwy, uwz,
+                                utx, uty, utz, rw);
+    float px, py, pz;
+    linkMomentum(l.q, load_f(f, static_cast<long long>(l.q) * ncellsPad + l.cell + nxny), w,
+                 px, py, pz);
+    atomicAdd(&out[3LL * l.tri + 0], px);
+    atomicAdd(&out[3LL * l.tri + 1], py);
+    atomicAdd(&out[3LL * l.tri + 2], pz);
+}
+
 __global__ void surfaceForcesKernel(const FPop* __restrict__ f,
                                     const std::uint8_t* __restrict__ flagsPad,
                                     const std::uint8_t* __restrict__ ownerMap,
@@ -448,24 +600,7 @@ __global__ void surfaceForcesKernel(const FPop* __restrict__ f,
         const float fy = r[3] * px + r[4] * py + r[5] * pz;
         const float fz = r[6] * px + r[7] * py + r[8] * pz;
         // Nearest triangle among the buckets around the midpoint's bucket.
-        const int gx = static_cast<int>(floorf((bx - g.origin[0]) / g.bucket));
-        const int gy = static_cast<int>(floorf((by - g.origin[1]) / g.bucket));
-        const int gz = static_cast<int>(floorf((bz - g.origin[2]) / g.bucket));
-        int best = -1;
-        float bestD = 3.4e38f;
-        for (int dz = -1; dz <= 1; ++dz)
-            for (int dy = -1; dy <= 1; ++dy)
-                for (int dx = -1; dx <= 1; ++dx) {
-                    const int cx = gx + dx, cy = gy + dy, cz = gz + dz;
-                    if (cx < 0 || cy < 0 || cz < 0 || cx >= g.n[0] || cy >= g.n[1] || cz >= g.n[2])
-                        continue;
-                    const long long bkt = cx + static_cast<long long>(g.n[0]) * (cy + static_cast<long long>(g.n[1]) * cz);
-                    for (int i = g.start[bkt]; i < g.start[bkt + 1]; ++i) {
-                        const int t = g.ids[i];
-                        const float d = pointTriDist2(g.tris + 9LL * t, bx, by, bz);
-                        if (d < bestD || (d == bestD && t < best)) { bestD = d; best = t; }
-                    }
-                }
+        const int best = nearestTriangle(g, bx, by, bz);
         if (best < 0) {
             atomicAdd(unmapped, 1ULL);
             continue;
@@ -878,6 +1013,51 @@ cudaError_t launchSurfaceForces(DeviceLatticeView lattice, const std::uint8_t* o
     surfaceForcesKernel<<<blocksFor(lattice.dims.cellCount()), kBlock, 0, stream>>>(
         lattice.f, lattice.flags, ownerMap, uwx, uwy, uwz, utx, uty, utz, lattice.dims,
         periodicZ, owner, back, grid, out, unmapped);
+    return cudaGetLastError();
+}
+
+cudaError_t launchCountSurfaceLinks(DeviceLatticeView lattice, const std::uint8_t* ownerMap,
+                                    bool periodicZ, std::uint8_t owner, unsigned long long* count,
+                                    cudaStream_t stream) {
+    if (!lattice.flags || !ownerMap || !count || lattice.dims.cellCount() <= 0)
+        return cudaErrorInvalidValue;
+    if (auto err = cudaMemsetAsync(count, 0, sizeof(unsigned long long), stream); err != cudaSuccess)
+        return err;
+    countSurfaceLinksKernel<<<blocksFor(lattice.dims.cellCount()), kBlock, 0, stream>>>(
+        lattice.flags, ownerMap, lattice.dims, periodicZ, owner, count);
+    return cudaGetLastError();
+}
+
+cudaError_t launchMapSurfaceLinks(DeviceLatticeView lattice, const std::uint8_t* ownerMap,
+                                  bool periodicZ, std::uint8_t owner, RigidMap back, TriGridView grid,
+                                  SurfaceLink* links, long long capacity, unsigned long long* counters,
+                                  cudaStream_t stream) {
+    if (!lattice.flags || !ownerMap || !links || capacity <= 0 || !counters || !grid.tris || !grid.start
+        || !grid.ids || !(grid.bucket > 0.0f) || lattice.dims.cellCount() <= 0)
+        return cudaErrorInvalidValue;
+    if (auto err = cudaMemsetAsync(counters, 0, 2 * sizeof(unsigned long long), stream); err != cudaSuccess)
+        return err;
+    mapSurfaceLinksKernel<<<blocksFor(lattice.dims.cellCount()), kBlock, 0, stream>>>(
+        lattice.flags, ownerMap, lattice.dims, periodicZ, owner, back, grid, links, capacity, counters);
+    return cudaGetLastError();
+}
+
+cudaError_t launchLinkForces(DeviceLatticeView lattice, const std::uint16_t* uwx,
+                             const std::uint16_t* uwy, const std::uint16_t* uwz,
+                             const std::uint16_t* utx, const std::uint16_t* uty,
+                             const std::uint16_t* utz, bool periodicZ, const SurfaceLink* links,
+                             long long count, float* out, std::int64_t triangles, cudaStream_t stream) {
+    if (!lattice.f || !out || triangles <= 0 || count < 0 || (count > 0 && !links)
+        || lattice.dims.cellCount() <= 0)
+        return cudaErrorInvalidValue;
+    // The wrapper owns zeroing (one call = one snapshot), links or none.
+    if (auto err = cudaMemsetAsync(out, 0, sizeof(float) * 3 * static_cast<std::size_t>(triangles), stream);
+        err != cudaSuccess)
+        return err;
+    if (count == 0) return cudaSuccess;
+    linkForcesKernel<<<blocksFor(count), kBlock, 0, stream>>>(
+        lattice.f, uwx, uwy, uwz, utx, uty, utz, lattice.dims, periodicZ, links, count, out,
+        static_cast<long long>(triangles));
     return cudaGetLastError();
 }
 

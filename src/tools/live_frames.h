@@ -196,6 +196,44 @@ struct PaceClock {
     }
 };
 
+/// Longest chunk the solver takes in one foilcfd_step call [steps].
+constexpr std::int64_t kMaxChunkSteps = 200000;
+
+/**
+ * @brief The next chunk's length (docs/LIVE.md, "Throughput"): how many steps
+ *        the solver takes in its next foilcfd_step call so the call lasts
+ *        about @p targetS.
+ *
+ * A call costs a fixed part (the loads and every armed surface measured
+ * twice, a synchronisation) and a part per step. Sizing the chunk as steps
+ * per second times the target, rounded to the nearest, treats the fixed part
+ * as if more steps would cost more of it: with a fixed part near the target
+ * the chunk rests wherever it happens to be (3 steps gave 3.1, rounded back
+ * to 3), and a run held up for a moment never found its way back to the
+ * chunk it had. So the rule is one of direction instead. A call that came in
+ * under the target grows the chunk by the ratio, and by one step at the
+ * least; a call that ran over shrinks it by the ratio. It rests at the chunk
+ * whose call fills the target from any start, and at one step when no chunk
+ * can (a call dearer than the target however short).
+ * Pure: the caller hands in the last call's length and time.
+ *
+ * @param chunk   steps of the last call (below 1 counts as 1)
+ * @param tookS   wall time that call took [s]
+ * @param targetS wall time a call should last [s]
+ * @return steps for the next call, 1 .. kMaxChunkSteps; @p chunk (clamped)
+ *         when a time is not usable
+ */
+inline std::int64_t nextChunk(std::int64_t chunk, double tookS, double targetS) {
+    chunk = std::clamp<std::int64_t>(chunk, 1, kMaxChunkSteps);
+    if (!(tookS > 0.0) || !(targetS > 0.0) || !std::isfinite(tookS) || !std::isfinite(targetS)) return chunk;
+    // ---- the chunk this call's rate would fit into the target, were the
+    //      whole call per-step cost (it never is: hence the direction rule) ----
+    const double scaled = std::floor(static_cast<double>(chunk) * targetS / tookS);
+    const auto fit = static_cast<std::int64_t>(std::clamp(scaled, 0.0, static_cast<double>(kMaxChunkSteps)));
+    const std::int64_t next = tookS < targetS ? std::max(chunk + 1, fit) : fit;
+    return std::clamp<std::int64_t>(next, 1, kMaxChunkSteps);
+}
+
 /// @brief The rate Q is normalised by (FOILCFD_SLICE_Q, the volume's plane 3):
 /// the reference speed over the cell edge [1/s].
 inline double qRate(const foilcfd_info& info) {
