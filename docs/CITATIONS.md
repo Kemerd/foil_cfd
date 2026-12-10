@@ -145,6 +145,25 @@ References for the headless library's rotor models (`src/lib/rotor_models.cuh`,
 | Leishman, J.G.: *Principles of Helicopter Aerodynamics,* 2nd ed. Cambridge University Press (2006). | Momentum theory in hover and climb (v_i = -V/2 + sqrt(V^2/4 + T/(2 rho A))) and the figure of merit T^1.5 / P the disk tests compare; the reference-speed estimate of an actuator disk (the far-wake speed V + 2 v_i). |
 | Pereira, J.L.: *Hover and wind-tunnel testing of shrouded rotors for improved micro air vehicle design.* PhD thesis, University of Maryland (2008). | Ideal shrouded-rotor momentum theory: at equal power a shroud with exit-to-disk area ratio sigma gives (2 sigma)^(1/3) the open rotor's thrust, and the rotor carries 1/(2 sigma) of the total; the band of the ducted-disk test. |
 
+### Moving bodies: prescribed rigid motion (added 2026-12-09)
+
+References for the headless library's moving bodies (`foilcfd_set_body_motion`,
+`src/lib/foilcfd_capi.cpp` and `src/lib/body_kernels.cu`; design in
+[docs/MOVING_BODIES.md](MOVING_BODIES.md)) and their validations
+(`tests/test_moving_bodies.cpp`).
+
+| Citation | Use in FoilCFD |
+|---|---|
+| Ladd, A.J.C.: *Numerical simulations of particulate suspensions via a discretized Boltzmann equation. Part 1. Theoretical foundation.* J. Fluid Mech. 271, 285-309 (1994); DOI 10.1017/S0022112094001771. | The moving-wall bounce-back term 6 w_q rho_w (c_q . u_w) every link of a moving body carries (already the rotors' and the ground's). |
+| Wen, B., Zhang, C., Tu, Y., Wang, C., Fang, H.: *Galilean invariant fluid-solid interfacial dynamics in lattice Boltzmann simulations.* J. Comput. Phys. 266, 161-170 (2014); DOI 10.1016/j.jcp.2014.02.018. | The Galilean-invariant momentum exchange the loads of a moving body are measured with. |
+| Caiazzo, A.: *Analysis of lattice Boltzmann nodes initialisation in moving boundary problems.* Prog. Comput. Fluid Dyn. 8(1-4), 3-10 (2008); DOI 10.1504/PCFD.2008.018074. | The refill of the cells a scheduled body uncovers: the equilibrium at the boundary velocity plus a neighbour's non-equilibrium part (eq. 26), which the paper shows restores the interior scheme's accuracy where the equilibrium refill alone leaves a first-order error. |
+| Lallemand, P., Luo, L.-S.: *Lattice Boltzmann method for moving boundaries.* J. Comput. Phys. 184(2), 406-421 (2003); DOI 10.1016/S0021-9991(02)00022-0. | The boundary velocity the refilled node's equilibrium takes (the "simple approach" Caiazzo starts from). |
+| Aidun, C.K., Lu, Y., Ding, E.-J.: *Direct analysis of particulate suspensions with inertia using the discrete Boltzmann equation.* J. Fluid Mech. 373, 287-311 (1998); DOI 10.1017/S0022112098002493. | The momentum of covered and uncovered nodes, which the library's loads leave out (stated as a limit: spikes at the re-cut period). |
+| Bouzidi, M., Firdaouss, M., Lallemand, P.: *Momentum transfer of a Boltzmann-lattice fluid with boundaries.* Phys. Fluids 13(11), 3452-3459 (2001); DOI 10.1063/1.1399290. | Interpolated bounce-back, considered for moving bodies and left to the app's resolved vanes (docs/MOVING_BODIES.md, "What was not chosen"). |
+| Theodorsen, T.: *General theory of aerodynamic instability and the mechanism of flutter.* NACA Report 496 (1935); NTRS 19930090935. | The lift of a thin airfoil plunging or pitching harmonically, C(k) = H1(k) / (H1(k) + i H0(k)): the amplitude and phase the small-amplitude validations are checked against. |
+| McAlister, K.W., Carr, L.W., McCroskey, W.J.: *Dynamic stall experiments on the NACA 0012 airfoil.* NASA TP-1100 (1978); NTRS 19780009057. | The dynamic stall validation: alpha = 15 + 10 sin wt, k = 0.10, Re 2.5e6, M 0.09. Table 2, case 54(d) (no modification, no end plates): Cl max 2.74, Cd max 1.11, -Cm max 0.46, mean Cl 1.18. Table 3 (end plates): Cn max at wt = 1.16 rad, -Cm max at 1.26 rad. Fig. 6: static Cn peaks near 1.5 at about 16 deg; the authors put the tunnel's wall interference at up to 15 % of the normal force (chord-to-width 0.4). |
+| Abbott, I.H., von Doenhoff, A.E.: *Theory of Wing Sections.* Dover (1959). | The NACA 4-digit thickness distribution of the validations' NACA 0012 (with the closed-edge last coefficient -0.1036), and thin-airfoil theory's lift slope of 2 pi per radian the polar check is held to. |
+
 ## House findings worth citing internally
 
 - Quasi-2D span-periodic LBM domains never reach a stall break (lift keeps

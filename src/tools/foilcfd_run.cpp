@@ -39,9 +39,14 @@
  *                   "rotor": { "rpm": 12000 | "omega_rads": 1256.6,
  *                              "axis": [1,0,0], "point_m": [x,y,z],
  *                              "revoxelize_every": 0 },       (optional)
- *                   "motion": { "rotation_deg": [[t, deg], ...],
- *                               "axis": [0,0,1], "point_m": [x,y,z] } } ],
- *                                                         (optional, not with rotor)
+ *                   "motion": { "rotation_deg": [[t, deg], ...] | sine,
+ *                               "axis": [0,0,1], "point_m": [x,y,z],
+ *                               "translation": [ { "direction": [0,1,0],
+ *                                                  "m": [[t, m], ...] | sine } ],
+ *                               "start_s": 0, "revoxelize_every": 0 } } ],
+ *                                                         (optional, not with rotor;
+ *                                                          sine = { "mean", "amplitude",
+ *                                                          "frequency_hz", "phase_deg" })
  *     "run": { "steps": N | "sim_time_s": T,            (exactly one)
  *              "sample_every": S,                       (optional, ~200 samples)
  *              "average_last_fraction": 0.5,            (optional, (0, 1])
@@ -118,9 +123,19 @@
  *   - rotor.rpm / rotor.omega_rads may be a table instead of a number (a
  *     spin-up). Values within +-1e6 rpm; the rotor is built for the largest
  *     magnitude, and its sign may change.
- *   - bodies[i].motion.rotation_deg: the whole body turns about axis and
- *     point_m by the table's angle (a pitch sweep), relative to its placed
- *     pose, so the table starts at 0. Values within +-3600 degrees.
+ *   - bodies[i].motion: a prescribed rigid motion the library follows step
+ *     by step (foilcfd.h, "Moving bodies"): rotation_deg turns the body about
+ *     axis through point_m (a pitch sweep, a pitching or flapping section, a
+ *     control surface about its hinge line), translation slides it along up
+ *     to three directions (a plunge), each a table or a sine { "mean",
+ *     "amplitude", "frequency_hz", "phase_deg" } (degrees for the rotation,
+ *     metres for a translation; mean and phase optional). Angles and offsets
+ *     are relative to the placed pose; the body is built at the schedule's
+ *     t = 0 pose, which need not be the placed one. start_s holds the body
+ *     at that pose until the schedule's clock starts; the startup ramp never
+ *     scales it. History rows carry the pose: angle_deg,
+ *     angular_velocity_degs, offset_m, velocity_ms and the moving moment
+ *     point moment_ref_m. Values within +-3600 degrees and +-1e4 m.
  * Speeds are set every few steps (kMotionEvery); the library's startup ramp
  * still scales every speed while it runs (result "run.ramp_end_s").
  *
@@ -178,6 +193,12 @@ struct Sample {
     double force[3] = {0, 0, 0};
     double moment[3] = {0, 0, 0};
     double thrust = 0.0, torque = 0.0, power = 0.0;
+    // ---- a body on a prescribed motion: its pose at the sample ----
+    bool   scheduled = false;
+    double angleDeg = 0.0, rateDegS = 0.0;   ///< theta and theta' [deg, deg/s].
+    double offset[3] = {0, 0, 0};            ///< d, world [m].
+    double velocity[3] = {0, 0, 0};          ///< d', world [m/s].
+    double ref[3] = {0, 0, 0};               ///< The moment point at the sample, world [m].
 };
 
 /// @brief Mean of the samples from index @p from on.
@@ -428,9 +449,13 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
 
     // ---- motion ------------------------------------------------------------------
     const std::size_t nb = specs.size();
+    // A body on a prescribed motion is followed by the library itself, step
+    // by step (foilcfd_set_body_motion); only the tables the runner sets
+    // (speed, yaw, rotor speed) make a run "dynamic" here.
     const bool dynamic = speedTable.on() || yawTable.on() || std::any_of(specs.begin(), specs.end(), [](const BodySpec& b) {
-        return b.angleTable.on() || b.omegaTable.t.size() > 1;
+        return b.omegaTable.t.size() > 1;
     });
+    const bool anyScheduled = std::any_of(specs.begin(), specs.end(), [](const BodySpec& b) { return b.scheduled; });
     double groundUnit[3] = {0, 0, 0}; // ground velocity per m/s of speed
     if (speedTable.on())
         for (int q = 0; q < 3; ++q) groundUnit[q] = groundVel[q] / inflowLen;
@@ -452,15 +477,7 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
         if (yawTable.on()) check(foilcfd_set_inflow_yaw(sim, yawTable.at(tm)), sim, "inflow yaw");
         for (std::size_t i = 0; i < nb; ++i) {
             const BodySpec& b = specs[i];
-            if (b.angleTable.on()) {
-                // Aim at the table's angle at the chunk's end from where the
-                // body is now (the ramp may have held it back).
-                foilcfd_rotor_loads r{};
-                check(foilcfd_get_rotor_loads(sim, static_cast<int32_t>(i), &r), sim, "rotor state");
-                double w = (b.angleTable.at(t1) - r.angle_rad) / std::max(t1 - t0, 1e-30);
-                w = std::clamp(w, -b.omega, b.omega);
-                check(foilcfd_set_rotor_speed(sim, static_cast<int32_t>(i), w), sim, "rotation schedule");
-            } else if (b.rotor && b.omegaTable.t.size() > 1) {
+            if (b.rotor && b.omegaTable.t.size() > 1) {
                 check(foilcfd_set_rotor_speed(sim, static_cast<int32_t>(i), b.omegaTable.at(tm)), sim,
                       "rotor speed");
             }
@@ -635,18 +652,34 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
             Value rb = Value::object();
             rb.set("force_n", arr3(l.force_n));
             rb.set("moment_nm", arr3(l.moment_nm));
-            if (specs[i].rotor || specs[i].angleTable.on()) {
+            if (specs[i].rotor) {
                 foilcfd_rotor_loads r{};
                 check(foilcfd_get_rotor_loads(sim, static_cast<int32_t>(i), &r), sim, "rotor loads");
-                if (specs[i].rotor) {
-                    s.thrust = r.thrust_n; s.torque = r.torque_nm; s.power = r.shaft_power_w;
-                    rb.set("thrust_n", Value::number(r.thrust_n));
-                    rb.set("torque_nm", Value::number(r.torque_nm));
-                    rb.set("shaft_power_w", Value::number(r.shaft_power_w));
-                    rb.set("omega_rads", Value::number(r.omega_rads));
-                } else {
-                    rb.set("angle_deg", Value::number(r.angle_rad * 180.0 / 3.14159265358979323846));
+                s.thrust = r.thrust_n; s.torque = r.torque_nm; s.power = r.shaft_power_w;
+                rb.set("thrust_n", Value::number(r.thrust_n));
+                rb.set("torque_nm", Value::number(r.torque_nm));
+                rb.set("shaft_power_w", Value::number(r.shaft_power_w));
+                rb.set("omega_rads", Value::number(r.omega_rads));
+            }
+            if (specs[i].scheduled) {
+                // ---- the prescribed motion's pose at this sample: the replay
+                //      moves the part by it, the loads are read against it ----
+                foilcfd_body_motion_state ms{};
+                ms.struct_size = sizeof(ms);
+                check(foilcfd_get_body_motion(sim, static_cast<int32_t>(i), &ms), sim, "body motion");
+                s.scheduled = true;
+                s.angleDeg = ms.angle_rad * 180.0 / 3.14159265358979323846;
+                s.rateDegS = ms.angular_velocity_rads * 180.0 / 3.14159265358979323846;
+                for (int q = 0; q < 3; ++q) {
+                    s.offset[q] = ms.offset_m[q];
+                    s.velocity[q] = ms.velocity_ms[q];
+                    s.ref[q] = ms.moment_ref_m[q];
                 }
+                rb.set("angle_deg", Value::number(s.angleDeg));
+                rb.set("angular_velocity_degs", Value::number(s.rateDegS));
+                rb.set("offset_m", arr3(s.offset));
+                rb.set("velocity_ms", arr3(s.velocity));
+                rb.set("moment_ref_m", arr3(s.ref));
             }
             hist[i].push_back(s);
             rowBodies.push(std::move(rb));
@@ -770,6 +803,8 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
     run_.set("device", Value::string(info.device_name));
     run_.set("wall_model", Value::boolean(info.wall_treatment == FOILCFD_WALLS_MODELLED));
     run_.set("dynamic", Value::boolean(dynamic));
+    // Bodies on a prescribed motion (each body's "motion" block says how it ran).
+    run_.set("moving_bodies", Value::boolean(anyScheduled));
     if (info.rotor_models > 0) {
         run_.set("rotor_models", Value::number(info.rotor_models));
         run_.set("rotor_model_cells", Value::number(static_cast<double>(info.rotor_model_cells)));
@@ -845,6 +880,21 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
             mean.set("shaft_power_w", Value::number(m.power));
         }
         b.set("mean", std::move(mean));
+        if (s.scheduled) {
+            // ---- what the library made of the prescribed motion ----
+            foilcfd_body_motion_state ms{};
+            ms.struct_size = sizeof(ms);
+            check(foilcfd_get_body_motion(sim, static_cast<int32_t>(i), &ms), sim, "body motion");
+            Value mo = Value::object();
+            mo.set("max_surface_speed_ms", Value::number(ms.max_surface_speed_ms));
+            mo.set("revoxelize_every", Value::number(ms.revoxelize_every));
+            mo.set("revoxelizations", Value::number(static_cast<double>(ms.revoxelizations)));
+            mo.set("refilled_cells", Value::number(static_cast<double>(ms.refilled_cells)));
+            mo.set("start_s", Value::number(s.motionStart));
+            mo.set("angle_deg", Value::number(ms.angle_rad * 180.0 / 3.14159265358979323846));
+            mo.set("offset_m", arr3(ms.offset_m));
+            b.set("motion", std::move(mo));
+        }
         if (s.model != kSpecStl) {
             // A rotor model has no geometry to report.
             b.set("rotor_model", Value::string(s.model == kSpecDisk ? "disk" : "line"));
@@ -936,6 +986,23 @@ void runCase(const fs::path& casePath, const fs::path& surfaceBase, bool quiet, 
             }
             hb.set("force_n", std::move(fc));
             hb.set("moment_nm", std::move(mc));
+            if (specs[i].scheduled) {
+                // ---- the motion's own columns: pose, rates and the moving moment point ----
+                Value ac = Value::array(), rc = Value::array(), oc = Value::array(), vc = Value::array(),
+                      fc2 = Value::array();
+                for (const Sample& sm : hist[i]) {
+                    ac.push(Value::number(sm.angleDeg));
+                    rc.push(Value::number(sm.rateDegS));
+                    oc.push(arr3(sm.offset));
+                    vc.push(arr3(sm.velocity));
+                    fc2.push(arr3(sm.ref));
+                }
+                hb.set("angle_deg", std::move(ac));
+                hb.set("angular_velocity_degs", std::move(rc));
+                hb.set("offset_m", std::move(oc));
+                hb.set("velocity_ms", std::move(vc));
+                hb.set("moment_ref_m", std::move(fc2));
+            }
             if (specs[i].rotor) {
                 Value tc = Value::array(), qc = Value::array(), pc = Value::array();
                 for (const Sample& sm : hist[i]) {

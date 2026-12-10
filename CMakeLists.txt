@@ -287,10 +287,19 @@ if(FOILCFD_BUILD_LIBRARY)
     target_include_directories(test_live_throughput PRIVATE src/tools)
     target_link_libraries(test_live_throughput PRIVATE foilcfd_lib)
 
+    # Prescribed rigid motion (tests/test_moving_bodies.cpp, foilcfd.h "Moving
+    # bodies"): the quick checks (refusals, the cells following a translation
+    # and a rotation, the motion state), and with a case name the unsteady
+    # validations (Theodorsen plunge and pitch, dynamic stall against
+    # McAlister et al. 1978, a steady sweep's lift slope).
+    add_executable(test_moving_bodies tests/test_moving_bodies.cpp)
+    target_link_libraries(test_moving_bodies PRIVATE foilcfd_lib)
+    target_compile_features(test_moving_bodies PRIVATE cxx_std_17)
+
     # One output folder for all of them, per configuration, so the runner and
     # the test find the library beside them on Windows (no PATH games) and
     # through $ORIGIN on Linux. The app's own output location is untouched.
-    foreach(t foilcfd_lib foilcfd_run foilcfd_live test_capi test_rotor_models test_bitident test_run test_live_shear test_live_volume test_live_pace test_live_throughput)
+    foreach(t foilcfd_lib foilcfd_run foilcfd_live test_capi test_rotor_models test_bitident test_run test_live_shear test_live_volume test_live_pace test_live_throughput test_moving_bodies)
         set_target_properties(${t} PROPERTIES
             RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
             LIBRARY_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin/$<CONFIG>"
@@ -338,4 +347,13 @@ if(FOILCFD_BUILD_LIBRARY)
     set_tests_properties(test_live_pace PROPERTIES TIMEOUT 60)
     add_test(NAME test_live_throughput COMMAND test_live_throughput ${CMAKE_BINARY_DIR}/test_live_throughput_work)
     set_tests_properties(test_live_throughput PROPERTIES LABELS "gpu" TIMEOUT 600)
+    add_test(NAME test_moving_bodies COMMAND test_moving_bodies)
+    set_tests_properties(test_moving_bodies PROPERTIES LABELS "gpu" TIMEOUT 600)
+    # The unsteady validations: minutes each on a mid-range card, so they
+    # carry their own label (ctest -L validation runs them; -LE validation
+    # leaves them out of a routine run).
+    foreach(v theodorsen-plunge theodorsen-pitch dynamic-stall polar)
+        add_test(NAME val_moving_${v} COMMAND test_moving_bodies ${v} --out ${CMAKE_BINARY_DIR}/val_moving_work)
+        set_tests_properties(val_moving_${v} PROPERTIES LABELS "gpu;validation" TIMEOUT 3600)
+    endforeach()
 endif()

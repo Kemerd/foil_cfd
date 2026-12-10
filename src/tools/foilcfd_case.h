@@ -199,6 +199,31 @@ inline Table table(const Value& j, const std::string& where, double lo, double h
     return out;
 }
 
+/**
+ * @brief One channel of a body's prescribed motion as the case gives it: a
+ *        sinusoid or a table, already in the library's units (radians,
+ *        metres). The rows outlive the call that hands them to the library
+ *        (foilcfd_set_body_motion copies them).
+ */
+struct ChannelSpec {
+    int    kind = FOILCFD_CHANNEL_NONE; ///< foilcfd_channel_kind.
+    double mean = 0.0, amplitude = 0.0, frequencyHz = 0.0, phaseDeg = 0.0;
+    std::vector<double> rows;           ///< Table rows, [t, value] flattened.
+
+    /// @brief The library's view of this channel (rows by pointer).
+    foilcfd_motion_channel toAbi() const {
+        foilcfd_motion_channel c{};
+        c.kind = kind;
+        c.mean = mean;
+        c.amplitude = amplitude;
+        c.frequency_hz = frequencyHz;
+        c.phase_deg = phaseDeg;
+        c.table = rows.empty() ? nullptr : rows.data();
+        c.table_rows = static_cast<int32_t>(rows.size() / 2);
+        return c;
+    }
+};
+
 /// @brief A rotor speed: a number or a table, either in rpm or rad/s.
 inline Table rotorSpeed(const Value& j, const std::string& where, bool rpm) {
     const double k = rpm ? 2.0 * 3.14159265358979323846 / 60.0 : 1.0;
@@ -224,7 +249,15 @@ struct BodySpec {
     double omega = 0.0;           ///< Build speed [rad/s] (a table's largest).
     Table  omegaTable;            ///< Rotor speed over time [rad/s] (one row if constant).
     int    revoxEvery = 0;
-    Table  angleTable;            ///< Rotation schedule [rad] (empty: none).
+    Table  angleTable;            ///< Rotation table [rad] when the rotation is a table (empty: none).
+
+    // ---- prescribed rigid motion (body "motion", foilcfd_set_body_motion) ----
+    bool        scheduled = false;   ///< The body follows a prescribed motion.
+    ChannelSpec rotChannel;          ///< theta(t) [rad].
+    ChannelSpec transChannel[FOILCFD_MAX_TRANSLATION_CHANNELS]; ///< s_k(t) [m].
+    double      transDir[FOILCFD_MAX_TRANSLATION_CHANNELS][3] = {}; ///< Their directions (world).
+    double      motionStart = 0.0;   ///< motion.start_s [s].
+    bool        hasTranslation = false; ///< At least one translation channel.
 
     // ---- rotor model (model != kSpecStl); rotor is true for one ----------
     int    model = kSpecStl;      ///< kSpecStl, kSpecDisk or kSpecLine.
@@ -272,6 +305,46 @@ inline const Value& need(const Value& obj, const char* key, const std::string& w
     const Value* v = obj.find(key);
     if (!v) throw CaseError(where + "." + key + " is required");
     return *v;
+}
+
+/**
+ * @brief Parse one motion channel: a table [[t, value], ...] or a sine
+ *        { "mean", "amplitude", "frequency_hz", "phase_deg" } (mean and phase
+ *        optional, 0). Values are in the case's unit (degrees for a rotation,
+ *        metres for a translation), checked against +-@p limit (|mean| +
+ *        |amplitude| for a sine) and multiplied by @p scale into the library's.
+ */
+inline ChannelSpec motionChannel(const Value& j, const std::string& where, double limit, double scale) {
+    ChannelSpec c;
+    if (j.isArray()) {
+        const Table t = table(j, where, -limit, limit, scale);
+        c.kind = FOILCFD_CHANNEL_TABLE;
+        for (std::size_t i = 0; i < t.t.size(); ++i) {
+            c.rows.push_back(t.t[i]);
+            c.rows.push_back(t.v[i]);
+        }
+        return c;
+    }
+    if (!j.isObject())
+        throw CaseError(where + " must be a table [[t, value], ...] or a sine {\"mean\", \"amplitude\", \"frequency_hz\", \"phase_deg\"}");
+    onlyKeys(j, where, {"mean", "amplitude", "frequency_hz", "phase_deg"});
+    const double mean = optNum(j, "mean", 0.0, where);
+    const double amp = num(need(j, "amplitude", where), where + ".amplitude");
+    const double f = num(need(j, "frequency_hz", where), where + ".frequency_hz");
+    const double ph = optNum(j, "phase_deg", 0.0, where);
+    if (!(f > 0.0) || f > 1.0e6) throw CaseError(where + ".frequency_hz must be above 0 and at most 1e6");
+    if (std::fabs(mean) + std::fabs(amp) > limit) {
+        char lim[64];
+        std::snprintf(lim, sizeof lim, "%.10g", limit);
+        throw CaseError(where + ": |mean| + |amplitude| must be at most " + lim);
+    }
+    if (std::fabs(ph) > 3600.0) throw CaseError(where + ".phase_deg must be within +-3600");
+    c.kind = FOILCFD_CHANNEL_SINE;
+    c.mean = mean * scale;
+    c.amplitude = amp * scale;
+    c.frequencyHz = f;
+    c.phaseDeg = ph;
+    return c;
 }
 
 /// @brief A table of rows of three numbers, flattened row by row.
@@ -801,27 +874,46 @@ inline void parseCase(const fs::path& casePath, CaseSpec& cs) {
                 s.rotor = true;
             }
             if (const Value* m = b.find("motion")) {
+                // ---- a prescribed rigid motion (foilcfd_set_body_motion): a
+                //      rotation about axis / point_m and up to three
+                //      translations, each a table or a sine ----
                 const std::string wm = w + ".motion";
                 if (s.rotor) throw CaseError(wm + " cannot go with rotor (a rotor already turns)");
-                onlyKeys(*m, wm, {"rotation_deg", "axis", "point_m"});
+                onlyKeys(*m, wm, {"rotation_deg", "axis", "point_m", "translation", "start_s", "revoxelize_every"});
                 const Value* rd = m->find("rotation_deg");
-                if (!rd) throw CaseError(wm + " needs rotation_deg");
-                s.angleTable = table(*rd, wm + ".rotation_deg", -3600.0, 3600.0,
-                                     3.14159265358979323846 / 180.0);
-                if (s.angleTable.v.front() != 0.0)
-                    throw CaseError(wm + ".rotation_deg must start at 0 (angles are relative to the placed pose)");
-                if (!optVec3(*m, "axis", wm, s.axis)) throw CaseError(wm + ".axis is required");
-                if (!optVec3(*m, "point_m", wm, s.point)) throw CaseError(wm + ".point_m is required");
-                if (!(std::sqrt(s.axis[0] * s.axis[0] + s.axis[1] * s.axis[1] + s.axis[2] * s.axis[2]) > 0.0))
-                    throw CaseError(wm + ".axis must not be zero");
-                // Built as a rotor fast enough for the steepest part of the
-                // table; a table that never moves leaves the body still.
-                if (s.angleTable.maxSlope() > 0.0) {
-                    s.omega = kScheduleHeadroom * s.angleTable.maxSlope();
-                    s.omegaTable = Table{{0.0}, {0.0}};
-                } else {
-                    s.angleTable = Table{};
+                const Value* tr = m->find("translation");
+                if (!rd && !tr) throw CaseError(wm + " needs rotation_deg, translation or both");
+                const double deg = 3.14159265358979323846 / 180.0;
+                if (rd) {
+                    s.rotChannel = motionChannel(*rd, wm + ".rotation_deg", 3600.0, deg);
+                    if (s.rotChannel.kind == FOILCFD_CHANNEL_TABLE) s.angleTable = table(*rd, wm + ".rotation_deg", -3600.0, 3600.0, deg);
+                    if (!optVec3(*m, "axis", wm, s.axis)) throw CaseError(wm + ".axis is required with rotation_deg");
+                    if (!(std::sqrt(s.axis[0] * s.axis[0] + s.axis[1] * s.axis[1] + s.axis[2] * s.axis[2]) > 0.0))
+                        throw CaseError(wm + ".axis must not be zero");
                 }
+                // The hinge point: required with a rotation, the placed origin otherwise.
+                if (!optVec3(*m, "point_m", wm, s.point) && rd) throw CaseError(wm + ".point_m is required with rotation_deg");
+                if (tr) {
+                    if (!tr->isArray() || tr->a.empty() || tr->a.size() > FOILCFD_MAX_TRANSLATION_CHANNELS)
+                        throw CaseError(wm + ".translation must be a list of 1 to 3 { \"direction\": [x, y, z], \"m\": table or sine }");
+                    for (std::size_t k = 0; k < tr->a.size(); ++k) {
+                        const std::string wk = wm + ".translation[" + std::to_string(k) + "]";
+                        onlyKeys(tr->a[k], wk, {"direction", "m"});
+                        double* d = s.transDir[k];
+                        if (!optVec3(tr->a[k], "direction", wk, d)) throw CaseError(wk + ".direction is required");
+                        if (!(std::sqrt(d[0] * d[0] + d[1] * d[1] + d[2] * d[2]) > 0.0))
+                            throw CaseError(wk + ".direction must not be zero");
+                        s.transChannel[k] = motionChannel(need(tr->a[k], "m", wk), wk + ".m", 1.0e4, 1.0);
+                    }
+                    s.hasTranslation = true;
+                }
+                s.motionStart = optNum(*m, "start_s", 0.0, wm);
+                if (s.motionStart < 0.0 || s.motionStart > 1.0e4) throw CaseError(wm + ".start_s must be 0 to 10000 s");
+                const double ev = optNum(*m, "revoxelize_every", 0.0, wm);
+                if (ev != std::floor(ev) || ev < 0 || ev > 1.0e9)
+                    throw CaseError(wm + ".revoxelize_every must be a whole number from 0 to 1e9");
+                s.revoxEvery = static_cast<int>(ev);
+                s.scheduled = true;
             }
             specs.push_back(s);
         }
@@ -914,8 +1006,22 @@ inline foilcfd_sim* createSim(const CaseSpec& cs) {
             check(foilcfd_add_stl_file(sim, s.stlPath.c_str(), &s.tr, &idx), sim, what.c_str());
         }
         if (s.hasRef) check(foilcfd_set_moment_reference(sim, idx, s.ref), sim, "moment point");
-        if (s.model == kSpecStl && (s.rotor || s.angleTable.on()))
+        if (s.model == kSpecStl && s.rotor)
             check(foilcfd_set_rotor(sim, idx, s.axis, s.point, s.omega, s.revoxEvery), sim, "rotor");
+        if (s.model == kSpecStl && s.scheduled) {
+            // ---- the prescribed motion: the library follows it step by step ----
+            foilcfd_body_motion mo{};
+            mo.struct_size = sizeof(mo);
+            for (int k = 0; k < 3; ++k) { mo.axis[k] = s.axis[k]; mo.point_m[k] = s.point[k]; }
+            mo.rotation = s.rotChannel.toAbi();
+            for (int k = 0; k < FOILCFD_MAX_TRANSLATION_CHANNELS; ++k) {
+                mo.translation[k] = s.transChannel[k].toAbi();
+                for (int c = 0; c < 3; ++c) mo.directions[k][c] = s.transDir[k][c];
+            }
+            mo.start_s = s.motionStart;
+            mo.revoxelize_every = s.revoxEvery;
+            check(foilcfd_set_body_motion(sim, idx, &mo), sim, "body motion");
+        }
     }
     if (cs.groundOn) check(foilcfd_set_ground(sim, 1, cs.groundVel), sim, "ground");
     // A yaw table starts the run at its first row (the ground turns with it).

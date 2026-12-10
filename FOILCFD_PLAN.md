@@ -418,3 +418,21 @@ Single CUDA stream; interop map/unmap brackets only the GL-touching kernels.
 Screenshots (M4 pair), 60-second quickstart, the fidelity-honesty section (§1 non-goals),
 UIUC database link + note that users drop `.dat` files into `airfoils/`, STL caveats (§7.4),
 license badge (PolyForm NC), and a short "how it works" with a one-paragraph LBM explainer.
+
+## 17. Moving bodies: prescribed rigid motion (headless library, added 2026-12-09)
+A host program designing an aircraft asked for moving bodies: a pitching or plunging section, a
+control surface about its hinge, a flapping part, and an alpha sweep that makes a polar in one run.
+- **API:** `foilcfd_set_body_motion` (a rotation about an axis through a hinge point and up to three
+  translations, each a sine or a table, with a start time) and `foilcfd_get_body_motion` (the pose,
+  the rates, the cut pose, the moving moment point, re-cuts and refilled cells). New structs and
+  functions only; ABI 3 kept. Case keys: `bodies[i].motion` (`rotation_deg`, `axis`, `point_m`,
+  `translation`, `start_s`, `revoxelize_every`); the runner's history rows carry the pose.
+- **Method:** the rotors' stair-step re-cut, at the pose of the middle of each cut period, Ladd's moving-wall
+  bounce-back with the schedule's exact wall speed (refreshed every 8 steps in the body's box),
+  Wen's Galilean-invariant momentum exchange, and Caiazzo's (2008) equilibrium-plus-non-equilibrium
+  refill of uncovered cells at the boundary velocity. The time step holds the fastest surface
+  point; the moment point rides the body.
+- **Validation:** Theodorsen (1935) plunge and pitch at k = 0.25, the dynamic stall of
+  McAlister, Carr & McCroskey (1978, NASA TP-1100) at k = 0.10, and a one-run polar's lift slope
+  (`tests/test_moving_bodies.cpp`, CTest label `validation`).
+- The whole design, its limits and its sources: [docs/MOVING_BODIES.md](docs/MOVING_BODIES.md).

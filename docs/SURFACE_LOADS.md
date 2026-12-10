@@ -97,9 +97,13 @@ records as they are. It also adds the centrifugal load from
 `omega_rads`, `axis` and `axis_point_m` (rho_material * omega^2 * r, r the
 distance from the axis), which the aerodynamic records do not include.
 
-A body moved by a `motion.rotation_deg` schedule is treated the same way: its
-records are in the placed pose, and each sample is rotated back by the
-schedule's angle at that sample.
+A body moved by a prescribed `motion` (a rotation about its hinge and up to
+three translations, docs/MOVING_BODIES.md) is treated the same way: its
+records are in the placed pose, and each sample's links are taken back
+through the pose its cells were cut at (turned back by the angle, slid back
+by the offset), the forces turned back with them. The aerodynamic records
+carry no inertial load of the motion; a structural model of a moving part
+adds its own from the schedule.
 
 ## What the forces are
 

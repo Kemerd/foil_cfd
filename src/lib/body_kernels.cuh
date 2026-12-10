@@ -52,6 +52,11 @@ struct OwnerMotion {
     float vel[3]   = {0.0f, 0.0f, 0.0f}; ///< Translational wall velocity.
     float omega[3] = {0.0f, 0.0f, 0.0f}; ///< Angular velocity [rad/step].
     float point[3] = {0.0f, 0.0f, 0.0f}; ///< Point on the rotation axis [cells].
+    /// 1 for a body on a prescribed schedule (foilcfd_set_body_motion): its
+    /// velocity is the schedule's own at every step, so the startup ramp does
+    /// not scale it (its pose is not ramped either). 0 for the ground and the
+    /// rotors, which ease up with the inflow.
+    float unramped = 0.0f;
 };
 
 /// @brief Row-major 3x3 rotation plus a pivot and a post-shift, applied to
@@ -114,6 +119,52 @@ cudaError_t launchWallVelocity(const std::uint8_t* flags,
                                std::uint16_t* uwx, std::uint16_t* uwy,
                                std::uint16_t* uwz, cudaStream_t stream);
 
+/// @brief Refresh the prescribed wall velocity of the moving bodies named in
+/// @p slotMask inside @p box only: every SOLID cell of such an owner gets the
+/// owner's rigid velocity at its wetted surface (the same arithmetic as
+/// launchWallVelocity), written to uw and, when given, to ut (the field the
+/// step reads with the wall model on, whose solid cells carry the walls' own
+/// velocity). Every other cell is left exactly as it is: the fluid cells keep
+/// the wall model's slip, other walls keep theirs. A scheduled body's speed
+/// changes every few steps while its cells stay put; this refresh costs its
+/// box, not the grid.
+/// @param slotMask Bit s set: owner slot s (body index) is refreshed.
+/// @param ut*      May be null (no wall model).
+cudaError_t launchWallVelocityBox(const std::uint8_t* flags,
+                                  const std::uint8_t* ownerMap,
+                                  const OwnerMotion* motions, std::uint64_t slotMask,
+                                  float rampFactor, CellBox box, GridDims dims,
+                                  bool periodicZ, std::uint16_t* uwx,
+                                  std::uint16_t* uwy, std::uint16_t* uwz,
+                                  std::uint16_t* utx, std::uint16_t* uty,
+                                  std::uint16_t* utz, cudaStream_t stream);
+
+/// @brief Equilibrium-plus-non-equilibrium refill of the cells a moving body
+/// has just uncovered (Caiazzo 2008, "Analysis of lattice Boltzmann nodes
+/// initialisation in moving boundary problems", Prog. Comput. Fluid Dyn. 8,
+/// 3-10, eq. 26): a cell of @p box that the owner held before the
+/// re-voxelization (@p prevOwner) and that is plain fluid now gets
+///   f_j = f_eq_j(rho~, u_B) + (f_j - f_eq_j(rho_n, u_n)) at x + c_ex,
+/// where rho~ is the mean density of the cell's neighbours that were fluid
+/// before the swap, u_B the owner's rigid velocity at the cell centre (the
+/// boundary velocity, Lallemand & Luo 2003), and c_ex the link to the
+/// previously fluid neighbour that points furthest away from the cell's
+/// solid neighbours (the "flow depending extrapolation direction, not
+/// outgoing at k" of the paper). A cell with no such neighbour keeps the
+/// solver's own refill (the averaged equilibrium launchApplyFlagEdits wrote).
+/// Writes the CURRENT populations (the buffer the next pull reads).
+/// @param lattice   Current source view (padded f; its flags are the new ones).
+/// @param flags     New unpadded flag field.
+/// @param prevOwner Owner bytes before the swap (unpadded).
+/// @param ownerMap  Owner bytes after the swap (unpadded).
+/// @param motion    The owner's rigid motion (lattice units, unramped).
+/// @param count     Device counter of refilled cells (added to, not zeroed).
+cudaError_t launchRefillUncovered(DeviceLatticeView lattice, const std::uint8_t* flags,
+                                  const std::uint8_t* prevOwner,
+                                  const std::uint8_t* ownerMap, CellBox box,
+                                  std::uint8_t owner, OwnerMotion motion, bool periodicZ,
+                                  unsigned long long* count, cudaStream_t stream);
+
 /// @brief Per-owner Galilean-invariant momentum exchange (Wen et al. 2014)
 /// on the post-collision buffer: for each fluid cell and each link q whose
 /// neighbour x + c_q is solid,
@@ -160,7 +211,7 @@ struct TriGridView {
 
 /// @brief Per-triangle force snapshot of one owner: each of its wall links'
 /// momentum exchange (as launchBodyLoads computes it) is taken back to the
-/// placed pose by @p back (v' = pivot + R (v - pivot); identity for a still
+/// placed pose by @p back (v' = pivot + R (v - pivot) - shift; identity for a still
 /// body) and added to the nearest triangle within the 27 buckets around the
 /// link midpoint. Forces are lattice units in the placed pose, 3 floats per
 /// triangle (zeroed here); links with no triangle in reach count in

@@ -144,6 +144,71 @@ M3 axisAngle(const V3& unitAxis, double angle) {
 // Scene objects.
 // ===========================================================================
 
+/**
+ * @brief One channel of a prescribed motion (foilcfd_motion_channel), kept
+ *        on the host: a sinusoid or a piecewise-linear table, evaluated on
+ *        the schedule's own clock. Value, slope, range and steepest slope
+ *        are all the library needs from it: the pose, the wall speed, the
+ *        sub-box every pose fits in, and the time step.
+ */
+struct Channel {
+    int    kind = FOILCFD_CHANNEL_NONE; ///< foilcfd_channel_kind.
+    double mean = 0.0;                  ///< Sine: centre value.
+    double amp = 0.0;                   ///< Sine: half swing.
+    double omega = 0.0;                 ///< Sine: 2 pi f [rad/s].
+    double phase = 0.0;                 ///< Sine: phase [rad].
+    std::vector<double> t, v;           ///< Table rows (times rise strictly).
+
+    /// @brief True when the channel can move anything at all.
+    bool on() const { return kind == FOILCFD_CHANNEL_SINE || kind == FOILCFD_CHANNEL_TABLE; }
+
+    /// @brief Value at schedule time @p ts [s] (held flat past a table's ends).
+    double value(double ts) const {
+        if (kind == FOILCFD_CHANNEL_SINE) return mean + amp * std::sin(omega * ts + phase);
+        if (kind != FOILCFD_CHANNEL_TABLE || t.empty()) return 0.0;
+        if (ts <= t.front()) return v.front();
+        if (ts >= t.back()) return v.back();
+        const auto it = std::upper_bound(t.begin(), t.end(), ts);
+        const std::size_t i = static_cast<std::size_t>(it - t.begin());
+        const double a = (ts - t[i - 1]) / (t[i] - t[i - 1]);
+        return v[i - 1] + a * (v[i] - v[i - 1]);
+    }
+
+    /// @brief Slope at schedule time @p ts [value per s]: the sine's
+    ///        derivative, a table segment's slope (0 past either end).
+    double slope(double ts) const {
+        if (kind == FOILCFD_CHANNEL_SINE) return amp * omega * std::cos(omega * ts + phase);
+        if (kind != FOILCFD_CHANNEL_TABLE || t.size() < 2) return 0.0;
+        if (ts < t.front() || ts >= t.back()) return 0.0;
+        const auto it = std::upper_bound(t.begin(), t.end(), ts);
+        const std::size_t i = static_cast<std::size_t>(it - t.begin());
+        if (i == 0 || i >= t.size()) return 0.0;
+        return (v[i] - v[i - 1]) / (t[i] - t[i - 1]);
+    }
+
+    /// @brief Smallest and largest value the channel ever takes.
+    void range(double& lo, double& hi) const {
+        if (kind == FOILCFD_CHANNEL_SINE) {
+            lo = mean - std::fabs(amp);
+            hi = mean + std::fabs(amp);
+            return;
+        }
+        lo = hi = 0.0;
+        if (kind != FOILCFD_CHANNEL_TABLE || v.empty()) return;
+        lo = hi = v.front();
+        for (double x : v) { lo = std::min(lo, x); hi = std::max(hi, x); }
+    }
+
+    /// @brief Steepest |slope| the channel ever has [value per s].
+    double maxSlope() const {
+        if (kind == FOILCFD_CHANNEL_SINE) return std::fabs(amp) * omega;
+        double m = 0.0;
+        for (std::size_t i = 1; i < t.size(); ++i)
+            m = std::max(m, std::fabs(v[i] - v[i - 1]) / (t[i] - t[i - 1]));
+        return m;
+    }
+};
+
 /// Kinds of rotor model a body can be (Body::model).
 constexpr int kModelNone = 0; ///< An STL body (still, rotor or scheduled).
 constexpr int kModelDisk = 1; ///< Actuator disk (foilcfd_add_actuator_disk).
@@ -189,6 +254,21 @@ struct Body {
     std::uint32_t  thinCount = 0;      ///< Entries in dThinIds; 0 = inside rule only.
     std::int64_t   surfaceCells = 0;   ///< Cells the last surface pass added.
     double       omegaBuild = 0.0;   ///< |omega| at the build: the cap of set_rotor_speed.
+
+    // ---- prescribed rigid motion (foilcfd_set_body_motion) ----------------
+    // The rotation reuses the rotor's axisW / pointW (world, placed pose),
+    // axisT / pointL (tunnel frame, lattice cells), angle (the angle the
+    // cells were cut at), revoxRequested and revoxCount.
+    bool    scheduled = false;          ///< The body follows a prescribed motion.
+    Channel rot;                        ///< theta(t) [rad].
+    std::array<Channel, FOILCFD_MAX_TRANSLATION_CHANNELS> trans; ///< s_k(t) [m].
+    std::array<V3, FOILCFD_MAX_TRANSLATION_CHANNELS> dirW{};     ///< Unit directions, world.
+    std::array<V3, FOILCFD_MAX_TRANSLATION_CHANNELS> dirT{};     ///< The same, tunnel frame.
+    double  startS = 0.0;               ///< Sim time the schedule's clock starts [s].
+    V3      offsetL{0, 0, 0};           ///< d of the pose the cells were cut at [cells].
+    V3      refL0{0, 0, 0};             ///< Moment point in the placed pose [cells].
+    double  maxSurfaceMs = 0.0;         ///< Fastest surface speed over the schedule [m/s].
+    double  rMaxM = 0.0;                ///< Farthest vertex from the hinge axis [m].
 
     // ---- surface loads (built on the first foilcfd_get_surface_forces) ----
     std::vector<float> latTris;      ///< Lattice-frame triangles at angle 0 (host).
@@ -374,6 +454,11 @@ struct foilcfd_sim {
     // ---- motion over time ----
     std::vector<lib::OwnerMotion> hMotion; ///< Host copy of dMotion.
 
+    // ---- prescribed body motion (foilcfd_set_body_motion) ----
+    int scheduledCount = 0;                ///< Bodies on a schedule.
+    std::uint8_t* dOwnerPrev = nullptr;    ///< Owner bytes before the last re-voxelization.
+    unsigned long long* dRefillCount = nullptr; ///< Refilled-cell counter (one per slot).
+
     // ---- wall model (FOILCFD_WALLS_MODELLED) ----
     bool wallModel = false;              ///< Config asked for it.
     std::uint16_t* dUt[3] = {nullptr, nullptr, nullptr}; ///< Own velocity (solid) + slip (fluid), what the step reads.
@@ -429,6 +514,8 @@ struct foilcfd_sim {
             for (auto& p : b.dAlForce) { cudaFree(p); p = nullptr; }
         }
         cudaFree(dFingerprint); dFingerprint = nullptr;
+        cudaFree(dOwnerPrev); dOwnerPrev = nullptr;
+        cudaFree(dRefillCount); dRefillCount = nullptr;
         cudaFree(dLoadsPre); dLoadsPre = nullptr;
         for (std::uint8_t** p : {&dFlags, &dOwner, &dBaseFlags, &dBaseOwner}) {
             cudaFree(*p); *p = nullptr;
@@ -553,6 +640,117 @@ V3 bodyRef(const Body& b) {
 }
 
 // ===========================================================================
+// Prescribed body motion: the schedule's pose and speed at a sim time.
+//
+// A point x of the placed body sits at p + d(t) + R(a, theta(t)) (x - p);
+// its wall moves at d'(t) + theta'(t) a x (x(t) - p - d(t)). The schedule's
+// clock is sim time minus start_s, held at 0 (pose of t = 0, no speed)
+// before it. These helpers are the one place that arithmetic lives.
+// ===========================================================================
+
+/// @brief Does the body's wall move (a rotor or a scheduled body)?
+bool moves(const Body& b) { return b.rotor || b.scheduled; }
+
+/// @brief The pose and speed of a scheduled body, world frame, SI.
+struct SchedulePose {
+    double ts = 0.0;      ///< Schedule time [s].
+    double angle = 0.0;   ///< theta [rad].
+    double omega = 0.0;   ///< theta' [rad/s] (0 before the clock starts).
+    V3     offset{0, 0, 0};   ///< d [m], world.
+    V3     velocity{0, 0, 0}; ///< d' [m/s], world.
+};
+
+/// @brief The schedule of @p b at sim time @p simT [s].
+SchedulePose scheduleAt(const Body& b, double simT) {
+    SchedulePose p;
+    if (!b.scheduled) return p;
+    const bool running = simT >= b.startS;
+    p.ts = running ? simT - b.startS : 0.0;
+    p.angle = b.rot.value(p.ts);
+    p.omega = running ? b.rot.slope(p.ts) : 0.0;
+    for (int k = 0; k < FOILCFD_MAX_TRANSLATION_CHANNELS; ++k) {
+        const Channel& c = b.trans[static_cast<std::size_t>(k)];
+        if (!c.on()) continue;
+        const V3& e = b.dirW[static_cast<std::size_t>(k)];
+        p.offset = add(p.offset, scale(e, c.value(p.ts)));
+        if (running) p.velocity = add(p.velocity, scale(e, c.slope(p.ts)));
+    }
+    return p;
+}
+
+/// @brief World displacement [m] to lattice displacement [cells] (rotation
+/// into the tunnel frame, then the cell size; no origin shift).
+V3 toLatticeVector(const foilcfd_sim* sim, const V3& w) {
+    return scale(mul(sim->R, w), 1.0 / sim->cfg.cell_size_m);
+}
+
+/// @brief The rigid motion of a scheduled body at sim time @p simT in the
+/// kernels' units (cells, steps), for the wall velocity and the refill.
+lib::OwnerMotion scheduledMotion(const foilcfd_sim* sim, const Body& b, double simT) {
+    lib::OwnerMotion m;
+    const SchedulePose p = scheduleAt(b, simT);
+    const double dt = static_cast<double>(sim->sc.dt);
+    // ---- d' in cells per step, theta' in radians per step ----
+    const V3 velL = scale(toLatticeVector(sim, p.velocity), dt);
+    const V3 offL = toLatticeVector(sim, p.offset);
+    const double omegaL = p.omega * dt;
+    for (int k = 0; k < 3; ++k) {
+        m.vel[k] = static_cast<float>(velL[k]);
+        m.omega[k] = static_cast<float>(b.axisT[k] * omegaL);
+        // The hinge rides the translation: velocities are taken about p + d.
+        m.point[k] = static_cast<float>(b.pointL[k] + offL[k]);
+    }
+    m.unramped = 1.0f; // the schedule is followed as given, never ramped
+    return m;
+}
+
+/// @brief The moment point of a scheduled body at sim time @p simT in
+/// lattice cells: the placed-pose point carried by the body's motion.
+V3 scheduledRefLattice(const foilcfd_sim* sim, const Body& b, double simT) {
+    const SchedulePose p = scheduleAt(b, simT);
+    const V3 offL = toLatticeVector(sim, p.offset);
+    const V3 turned = mul(axisAngle(b.axisT, p.angle), sub(b.refL0, b.pointL));
+    return add(add(b.pointL, offL), turned);
+}
+
+/// @brief The same point in the world frame [m] (what foilcfd_loads reports).
+V3 scheduledRefWorld(const Body& b, double simT) {
+    const SchedulePose p = scheduleAt(b, simT);
+    const V3 turned = mul(axisAngle(b.axisW, p.angle), sub(bodyRef(b), b.pointW));
+    return add(add(b.pointW, p.offset), turned);
+}
+
+/// @brief Sim time of step @p step [s] on the library's own clock.
+double simTimeAt(const foilcfd_sim* sim, std::int64_t step) {
+    return static_cast<double>(step) * static_cast<double>(sim->sc.dt);
+}
+
+/// Cut periods [steps] from which a scheduled body's cells are cut at the
+/// present pose instead of the period's middle: a body that is (almost)
+/// never re-cut has no coming period to centre on.
+constexpr int kCentredCutMaxPeriod = 1000000;
+
+/**
+ * @brief The sim time whose pose a scheduled body's cells are cut at, for a
+ *        cut made at @p tNow: the middle of the period the cells will stand
+ *        for, tNow + revoxEvery dt / 2 (time-centred). Cut at the present
+ *        pose instead, the cells lag the body by up to a whole period and by
+ *        half of one on average, and the wall's exact speed then pushes on a
+ *        wall that stands behind the body: measured on a plunging NACA 0004
+ *        at k = 0.25 (docs/MOVING_BODIES.md), the lift amplitude rose with
+ *        the period, +86 % with the cells never re-cut, +34 % re-cut every
+ *        249 steps and +20 % every 25, all in phase with the wall's speed.
+ *        Centred, the cells lead the body for half the period and lag it for
+ *        the other half, so the mean of that error is zero.
+ */
+double cutTime(const foilcfd_sim* sim, double tNow) {
+    const int n = sim->revoxEvery;
+    if (n <= 0 || n >= kCentredCutMaxPeriod) return tNow;
+    return tNow + 0.5 * static_cast<double>(n) * static_cast<double>(sim->sc.dt);
+}
+
+
+// ===========================================================================
 // Build helpers.
 // ===========================================================================
 
@@ -597,6 +795,69 @@ lib::CellBox clampBox(const foilcfd_sim* sim, const V3& lo, const V3& hi) {
     return b;
 }
 
+/// Angle between the poses envelopeBox samples [rad] (a quarter degree).
+constexpr double kEnvelopeStepRad = 0.25 * 3.14159265358979323846 / 180.0;
+
+/// Most vertex rotations envelopeBox spends (samples times vertices).
+constexpr double kEnvelopeBudget = 2.0e7;
+
+/**
+ * @brief The box (lattice cells, tunnel frame) that holds a scheduled body
+ *        at every pose its schedule can reach, before clampBox pads and clips
+ *        it: the placed vertices turned about the hinge at angles sampled
+ *        through the rotation channel's whole range (a quarter degree apart,
+ *        fewer for a very large mesh), then widened by every extreme of the
+ *        translation channels along their directions. The rotation and the
+ *        translation are bounded separately, so the box holds any
+ *        combination of the two whatever their timing. A point at radius r
+ *        can stray r dA / 2 past the nearest sample, so that much is added.
+ * @param lat Placed-pose vertices in lattice cells (9 floats per triangle).
+ * @param lo,hi Receive the box corners.
+ */
+void envelopeBox(const foilcfd_sim* sim, const Body& b, const std::vector<float>& lat, V3& lo, V3& hi) {
+    const double dx = sim->cfg.cell_size_m;
+    const std::size_t nv = lat.size() / 3;
+    lo = V3{1e300, 1e300, 1e300};
+    hi = V3{-1e300, -1e300, -1e300};
+    if (nv == 0) return;
+    // ---- the rotation channel's range and the angles sampled through it ----
+    double aLo = 0.0, aHi = 0.0;
+    b.rot.range(aLo, aHi);
+    const double span = aHi - aLo;
+    std::size_t n = 1;
+    if (span > 0.0) {
+        const double want = std::ceil(span / kEnvelopeStepRad) + 1.0;
+        const double budget = std::max(8.0, kEnvelopeBudget / static_cast<double>(nv));
+        n = static_cast<std::size_t>(std::clamp(want, 2.0, budget));
+    }
+    const double dA = n > 1 ? span / static_cast<double>(n - 1) : 0.0;
+    for (std::size_t s = 0; s < n; ++s) {
+        const M3 r = axisAngle(b.axisT, aLo + dA * static_cast<double>(s));
+        for (std::size_t i = 0; i + 2 < lat.size(); i += 3) {
+            const V3 p = add(b.pointL, mul(r, sub(V3{lat[i], lat[i + 1], lat[i + 2]}, b.pointL)));
+            for (int k = 0; k < 3; ++k) {
+                lo[k] = std::min(lo[k], p[k]);
+                hi[k] = std::max(hi[k], p[k]);
+            }
+        }
+    }
+    // ---- the samples' slack, then every extreme of the translation ----
+    const double pad = 0.5 * dA * (b.rMaxM / dx);
+    for (int j = 0; j < 3; ++j) {
+        double tlo = 0.0, thi = 0.0;
+        for (std::size_t k = 0; k < b.trans.size(); ++k) {
+            if (!b.trans[k].on()) continue;
+            double slo = 0.0, shi = 0.0;
+            b.trans[k].range(slo, shi);
+            const double e = b.dirT[k][static_cast<std::size_t>(j)] / dx;
+            tlo += std::min(e * slo, e * shi);
+            thi += std::max(e * slo, e * shi);
+        }
+        lo[static_cast<std::size_t>(j)] += tlo - pad;
+        hi[static_cast<std::size_t>(j)] += thi + pad;
+    }
+}
+
 /// @brief Voxelize one body at its current angle into its sub-box and stamp
 /// it into (flags, owner) with owner byte index+1. Cells: the inside test
 /// (ray parity), plus the cells its thin triangles cross (surface pass).
@@ -606,14 +867,17 @@ void voxelizeBody(foilcfd_sim* sim, std::size_t index, std::uint8_t* flags,
     // The rigid map: rotate about the axis point by the current angle (rotors
     // only), then shift into sub-box coordinates.
     lib::RigidMap m;
-    if (b.rotor && b.angle != 0.0) {
+    if (moves(b) && b.angle != 0.0) {
         const M3 r = axisAngle(b.axisT, b.angle);
         for (int i = 0; i < 9; ++i) m.r[i] = static_cast<float>(r[i]);
     }
     for (int i = 0; i < 3; ++i) m.pivot[i] = static_cast<float>(b.pointL[i]);
-    m.shift[0] = static_cast<float>(b.box.x0);
-    m.shift[1] = static_cast<float>(b.box.y0);
-    m.shift[2] = static_cast<float>(b.box.z0);
+    // A scheduled body also slides by its offset d (cells): the map's
+    // v' = pivot + R (v - pivot) - shift takes it as a smaller shift.
+    const V3 slide = b.scheduled ? b.offsetL : V3{0, 0, 0};
+    m.shift[0] = static_cast<float>(b.box.x0 - slide[0]);
+    m.shift[1] = static_cast<float>(b.box.y0 - slide[1]);
+    m.shift[2] = static_cast<float>(b.box.z0 - slide[2]);
     cudaCheck(lib::launchMapTriangles(b.dTris, b.dWork, b.triCount, m, sim->stream),
               "triangle transform");
     // Fresh all-Fluid scratch (CellFlag::Fluid == 0), then ray parity.
@@ -848,7 +1112,7 @@ void wallBuild(foilcfd_sim* sim, const std::vector<std::uint8_t>& flags) {
     lib::CellBox region;
     bool any = false;
     for (const Body& b : sim->bodies) {
-        if (!b.rotor) continue;
+        if (!moves(b)) continue; // rotors and scheduled bodies re-cut their cells
         if (!any) { region = b.box; any = true; continue; }
         region.x0 = std::min(region.x0, b.box.x0); region.x1 = std::max(region.x1, b.box.x1);
         region.y0 = std::min(region.y0, b.box.y0); region.y1 = std::max(region.y1, b.box.y1);
@@ -1504,6 +1768,26 @@ void build(foilcfd_sim* sim) {
             uRef = std::max(uRef, modelSpeed(sim, b, norm(inflowW)));
             continue;
         }
+        if (b.scheduled) {
+            // A scheduled body's fastest surface point over its whole
+            // schedule: the translation's speed (the channels' steepest
+            // slopes added, a bound whatever their directions) plus the
+            // turn rate times the farthest vertex from the hinge axis.
+            double r2 = 0.0;
+            for (std::size_t i = 0; i < b.world.size(); i += 3) {
+                const V3 rel = sub(V3{b.world[i], b.world[i + 1], b.world[i + 2]}, b.pointW);
+                const V3 perp = sub(rel, scale(b.axisW, dot(rel, b.axisW)));
+                r2 = std::max(r2, dot(perp, perp));
+            }
+            b.rMaxM = b.rot.on() ? std::sqrt(r2) : 0.0;
+            double slide = 0.0;
+            for (const Channel& ch : b.trans) slide += ch.maxSlope();
+            b.maxSurfaceMs = slide + b.rot.maxSlope() * b.rMaxM;
+            if (!std::isfinite(b.maxSurfaceMs))
+                raise(FOILCFD_ERR_INVALID_ARGUMENT, "the motion of body " + b.name + " has no finite speed");
+            uRef = std::max(uRef, b.maxSurfaceMs);
+            continue;
+        }
         if (!b.rotor) continue;
         // Tip radius: farthest vertex from the axis line.
         double r2 = 0.0;
@@ -1567,7 +1851,8 @@ void build(foilcfd_sim* sim) {
     cudaCheck(cudaMemGetInfo(&freeB, &totalB), "device memory query");
     const double need = static_cast<double>(sim->dims.paddedCellCount()) * (2.0 * kQ * sizeof(FPop) + 1.0)
                       + static_cast<double>(ncells) * (4 * sizeof(float) + 5 + 3 * sizeof(std::uint16_t))
-                      + (sim->wallModel ? static_cast<double>(ncells) * 3 * sizeof(std::uint16_t) : 0.0);
+                      + (sim->wallModel ? static_cast<double>(ncells) * 3 * sizeof(std::uint16_t) : 0.0)
+                      + (sim->scheduledCount > 0 ? static_cast<double>(ncells) : 0.0); // previous owners
     if (need > 0.95 * static_cast<double>(freeB))
         raise(FOILCFD_ERR_OUT_OF_MEMORY,
               "the grid needs about " + std::to_string(static_cast<long long>(need / 1048576.0))
@@ -1621,6 +1906,13 @@ void build(foilcfd_sim* sim) {
                 lo[k] = mid[k] - ext;
                 hi[k] = mid[k] + ext;
             }
+        } else if (b.scheduled) {
+            // ---- a scheduled body: the sub-box must hold every pose ----
+            b.axisT = mul(sim->R, b.axisW);
+            b.pointL = toLattice(sim, b.pointW);
+            for (std::size_t k = 0; k < b.dirW.size(); ++k) b.dirT[k] = mul(sim->R, b.dirW[k]);
+            b.refL0 = toLattice(sim, bodyRef(b));
+            envelopeBox(sim, b, lat, lo, hi);
         } else {
             b.pointL = V3{0, 0, 0}; // static bodies never rotate; pivot unused
         }
@@ -1637,8 +1929,9 @@ void build(foilcfd_sim* sim) {
                                   cudaMemcpyHostToDevice, sim->stream),
                   "triangle upload");
         findThinWalls(sim, bi);
-        // Static bodies go into the base field once; rotors wait for step 5.
-        if (!b.rotor) {
+        // Static bodies go into the base field once; rotors and scheduled
+        // bodies wait for step 5 (they are cut again at every re-voxelization).
+        if (!moves(b)) {
             voxelizeBody(sim, bi, sim->dBaseFlags, sim->dBaseOwner);
             if (b.solidCells == 0)
                 raise(FOILCFD_ERR_GEOMETRY,
@@ -1669,6 +1962,35 @@ void build(foilcfd_sim* sim) {
                               ? b.revoxRequested
                               : std::max(1, static_cast<int>(std::floor(0.5 / std::max(tip, 1e-9))));
         autoEvery = autoEvery == 0 ? every : std::min(autoEvery, every);
+    }
+    // ---- scheduled bodies: the period in which their fastest surface point
+    //      travels half a cell, then their first cut, at the pose of that
+    //      first period's middle (cutTime) ----
+    for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
+        Body& b = sim->bodies[bi];
+        if (!b.scheduled) continue;
+        // Surface speed in cells per step; a schedule that never moves (all
+        // its channels flat) needs no re-cut: the largest period stands.
+        const double fastest = b.maxSurfaceMs * static_cast<double>(sim->sc.dt) / dx;
+        constexpr double kNeverRecut = 1.0e9;
+        const double autoN = fastest > 0.0 ? std::floor(0.5 / fastest) : kNeverRecut;
+        const int every = b.revoxRequested > 0
+                              ? b.revoxRequested
+                              : static_cast<int>(std::clamp(autoN, 1.0, kNeverRecut));
+        autoEvery = autoEvery == 0 ? every : std::min(autoEvery, every);
+    }
+    sim->revoxEvery = autoEvery;
+    for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
+        Body& b = sim->bodies[bi];
+        if (!b.scheduled) continue;
+        const SchedulePose p0 = scheduleAt(b, cutTime(sim, 0.0));
+        b.angle = p0.angle;
+        b.offsetL = toLatticeVector(sim, p0.offset);
+        voxelizeBody(sim, bi, sim->dFlags, sim->dOwner);
+        if (b.solidCells == 0)
+            raise(FOILCFD_ERR_GEOMETRY, "moving body " + std::to_string(bi) + " (" + b.name
+                                            + ") voxelized to no cells at its start pose: it lies outside "
+                                              "the domain or is not closed");
     }
     sim->revoxEvery = autoEvery;
     std::vector<std::uint8_t> initFlags(ncz);
@@ -1706,8 +2028,14 @@ void build(foilcfd_sim* sim) {
     for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
         const Body& b = sim->bodies[bi];
         const V3 refW = bodyRef(b);
-        const V3 refL = toLattice(sim, refW);
+        // A scheduled body's moment point rides its motion (its pose at t = 0).
+        const V3 refL = b.scheduled ? scheduledRefLattice(sim, b, 0.0) : toLattice(sim, refW);
         for (int k = 0; k < 3; ++k) refs[bi * 3 + k] = static_cast<float>(refL[k]);
+        if (b.scheduled) {
+            motions[bi] = scheduledMotion(sim, b, 0.0);
+            sim->moving = true;
+            continue;
+        }
         if (!b.rotor) continue;
         for (int k = 0; k < 3; ++k) {
             motions[bi].omega[k] = static_cast<float>(b.axisT[k] * b.omegaLat);
@@ -1738,6 +2066,14 @@ void build(foilcfd_sim* sim) {
     for (auto& p : sim->dUw) {
         devAlloc(&p, ncz, "wall velocity field");
         cudaCheck(cudaMemsetAsync(p, 0, ncz * sizeof(std::uint16_t), sim->stream), "wall velocity clear");
+    }
+    if (sim->scheduledCount > 0) {
+        // The owner bytes before each re-voxelization (the refill finds the
+        // cells a body left by them) and one refill counter per body slot.
+        devAlloc(&sim->dOwnerPrev, ncz, "previous owner field");
+        devAlloc(&sim->dRefillCount, static_cast<std::size_t>(lib::kMaxBodies), "refill counters");
+        cudaCheck(cudaMemsetAsync(sim->dRefillCount, 0, lib::kMaxBodies * sizeof(unsigned long long), sim->stream),
+                  "refill counter clear");
     }
     if (sim->wallModel) {
         // The wall model: the step reads dUt, the walls' own velocity on
@@ -1781,36 +2117,138 @@ bool boxesWithin(const lib::CellBox& a, const lib::CellBox& b, int pad) {
         && a.z0 - pad < b.z1 && b.z0 < a.z1 + pad;
 }
 
-/// @brief Re-voxelize every rotor at its current angle and swap the flags.
+/// @brief Re-voxelize every rotor at its current angle and every scheduled
+/// body at its pose of the middle of the coming cut period (cutTime), swap
+/// the flags, and refill the cells the scheduled bodies left (Caiazzo 2008,
+/// launchRefillUncovered).
 void revoxelize(foilcfd_sim* sim) {
     const auto ncz = static_cast<std::size_t>(sim->dims.cellCount());
+    const double tNow = simTimeAt(sim, sim->steps);
+    // ---- the owners before the swap: the refill finds the cells a
+    //      scheduled body left by them ----
+    if (sim->scheduledCount > 0) {
+        if (!sim->dOwnerPrev) raise(FOILCFD_ERR_INTERNAL, "the previous owner field was never allocated");
+        cudaCheck(cudaMemcpyAsync(sim->dOwnerPrev, sim->dOwner, ncz, cudaMemcpyDeviceToDevice, sim->stream),
+                  "owner snapshot");
+    }
     cudaCheck(cudaMemcpyAsync(sim->dFlags, sim->dBaseFlags, ncz, cudaMemcpyDeviceToDevice, sim->stream),
               "flag copy");
     cudaCheck(cudaMemcpyAsync(sim->dOwner, sim->dBaseOwner, ncz, cudaMemcpyDeviceToDevice, sim->stream),
               "owner copy");
     for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
-        if (!sim->bodies[bi].rotor) continue;
+        Body& b = sim->bodies[bi];
+        if (!moves(b)) continue;
+        if (b.scheduled) {
+            // The cells stand for the body over the coming period, so they
+            // are cut at its pose of that period's middle (cutTime).
+            const SchedulePose p = scheduleAt(b, cutTime(sim, tNow));
+            b.angle = p.angle;
+            b.offsetL = toLatticeVector(sim, p.offset);
+        }
         voxelizeBody(sim, bi, sim->dFlags, sim->dOwner);
-        ++sim->bodies[bi].revoxCount;
+        ++b.revoxCount;
     }
     std::string err;
     if (!sim->solver->replaceFlagsOnDevice(sim->dFlags, nullptr, &err))
-        raise(FOILCFD_ERR_CUDA, "rotor geometry swap failed: " + err);
-    if (sim->wallModel) wallRebuildRegion(sim); // the rotor's wall cells moved
+        raise(FOILCFD_ERR_CUDA, "moving geometry swap failed: " + err);
+    // ---- refill what the scheduled bodies uncovered, on the populations the
+    //      next pull reads, then the span's ghost planes of that buffer ----
+    if (sim->scheduledCount > 0) {
+        const DeviceLatticeView view = sim->solver->latticeView();
+        for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
+            const Body& b = sim->bodies[bi];
+            if (!b.scheduled) continue;
+            cudaCheck(lib::launchRefillUncovered(view, sim->dFlags, sim->dOwnerPrev, sim->dOwner, b.box,
+                                                 static_cast<std::uint8_t>(bi + 1), scheduledMotion(sim, b, tNow),
+                                                 sim->periodicZ, sim->dRefillCount + bi, sim->stream),
+                      "moving body refill");
+        }
+        cudaCheck(launchRefreshGhostZ(view.f, sim->dims, sim->stream), "refill ghost planes");
+    }
+    if (sim->wallModel) wallRebuildRegion(sim); // the moving bodies' wall cells moved
     sim->slipDirty = true; // new wall cells need their velocity
     // A still body's link list stands on the flags it was read from. A rotor
-    // only ever turns plain fluid inside its swept box into its own solid
-    // (launchStampOwner), and a still body's links start from fluid cells
-    // within a cell of its box: the list of a body a swept box reaches is
-    // searched again at its next snapshot, every other body's stands.
+    // or a scheduled body only ever turns plain fluid inside its box into its
+    // own solid (launchStampOwner), and a still body's links start from fluid
+    // cells within a cell of its box: the list of a body a moving box reaches
+    // is searched again at its next snapshot, every other body's stands.
     for (Body& still : sim->bodies) {
-        if (still.rotor || !still.linksValid) continue;
+        if (moves(still) || !still.linksValid) continue;
         for (const Body& r : sim->bodies) {
-            if (!r.rotor || !boxesWithin(still.box, r.box, kLinkReachCells)) continue;
+            if (!moves(r) || !boxesWithin(still.box, r.box, kLinkReachCells)) continue;
             still.linksValid = false;
             break;
         }
     }
+}
+
+/// How far a scheduled body may stand from the pose its cells were cut at
+/// before a due re-cut is done [cells]: far below what changes a cell.
+constexpr double kRecutSlackCells = 1e-6;
+
+/// @brief Whether a due re-voxelization has anything to do: always with a
+/// rotor (it turns at its own speed); with scheduled bodies only, when one of
+/// them has moved off the pose its cells were cut at (its farthest point by
+/// more than kRecutSlackCells).
+bool recutNeeded(const foilcfd_sim* sim) {
+    const double tNow = simTimeAt(sim, sim->steps);
+    const double dx = sim->cfg.cell_size_m;
+    for (const Body& b : sim->bodies) {
+        if (b.rotor) return true;
+        if (!b.scheduled) continue;
+        const SchedulePose p = scheduleAt(b, cutTime(sim, tNow));
+        const V3 off = toLatticeVector(sim, p.offset);
+        const double moved = norm(sub(off, b.offsetL)) + std::fabs(p.angle - b.angle) * (b.rMaxM / dx);
+        if (moved > kRecutSlackCells) return true;
+    }
+    return false;
+}
+
+/// Most steps a scheduled body's wall speed is held between two refreshes:
+/// the speed of the batch's middle is used over the batch, so a sinusoid of
+/// period T steps is followed to (pi kBodyMotionEvery / T)^2 / 24 of its
+/// amplitude (about 1e-5 at T = 2000 steps).
+constexpr std::int64_t kBodyMotionEvery = 8;
+
+/// @brief Set every scheduled body's wall speed and moment point for the
+/// batch [steps, steps + k): the schedule at the batch's middle, uploaded,
+/// and the body's own solid cells refreshed in its box (launchWallVelocityBox).
+void applyScheduledMotion(foilcfd_sim* sim, std::int64_t k) {
+    if (sim->scheduledCount == 0) return;
+    const double tMid = simTimeAt(sim, sim->steps) + 0.5 * static_cast<double>(k) * static_cast<double>(sim->sc.dt);
+    std::uint64_t mask = 0;
+    lib::CellBox box;
+    bool any = false;
+    for (std::size_t bi = 0; bi < sim->bodies.size(); ++bi) {
+        const Body& b = sim->bodies[bi];
+        if (!b.scheduled) continue;
+        sim->hMotion[bi] = scheduledMotion(sim, b, tMid);
+        const V3 ref = scheduledRefLattice(sim, b, tMid);
+        for (int c = 0; c < 3; ++c) sim->hRefs[bi * 3 + static_cast<std::size_t>(c)] = static_cast<float>(ref[c]);
+        mask |= (1ULL << bi);
+        // ---- the union of the moving boxes: one launch refreshes them all ----
+        if (!any) { box = b.box; any = true; continue; }
+        box.x0 = std::min(box.x0, b.box.x0); box.x1 = std::max(box.x1, b.box.x1);
+        box.y0 = std::min(box.y0, b.box.y0); box.y1 = std::max(box.y1, b.box.y1);
+        box.z0 = std::min(box.z0, b.box.z0); box.z1 = std::max(box.z1, b.box.z1);
+    }
+    // Pageable host memory: the copies are staged before the calls return,
+    // so the host tables may change again at the next batch.
+    cudaCheck(cudaMemcpyAsync(sim->dMotion, sim->hMotion.data(), sim->hMotion.size() * sizeof(lib::OwnerMotion),
+                              cudaMemcpyHostToDevice, sim->stream),
+              "motion upload");
+    cudaCheck(cudaMemcpyAsync(sim->dRefs, sim->hRefs.data(), sim->hRefs.size() * sizeof(float),
+                              cudaMemcpyHostToDevice, sim->stream),
+              "moment point upload");
+    // The box grown by one cell: a solid cell's speed reads its fluid
+    // neighbours (the wetted midpoints), which a box edge cell has outside.
+    box = growBox(sim, box, 1);
+    const bool ut = sim->wallModel;
+    cudaCheck(lib::launchWallVelocityBox(sim->dFlags, sim->dOwner, sim->dMotion, mask, sim->slipFactor, box,
+                                         sim->dims, sim->periodicZ, sim->dUw[0], sim->dUw[1], sim->dUw[2],
+                                         ut ? sim->dUt[0] : nullptr, ut ? sim->dUt[1] : nullptr,
+                                         ut ? sim->dUt[2] : nullptr, sim->stream),
+              "moving body wall velocity");
 }
 
 /// @brief Momentum-exchange reduction of every owner on the current
@@ -2007,7 +2445,7 @@ void buildTriGrid(foilcfd_sim* sim, Body& b) {
 void buildSurfaceLinks(foilcfd_sim* sim, std::size_t bi) {
     Body& b = sim->bodies[bi];
     if (b.linksValid) return;
-    if (b.rotor) raise(FOILCFD_ERR_INTERNAL, "a rotor keeps no link list");
+    if (moves(b)) raise(FOILCFD_ERR_INTERNAL, "a moving body keeps no link list");
     if (!b.dLinkCounters) devAlloc(&b.dLinkCounters, 2, "surface link counters");
     const auto owner = static_cast<std::uint8_t>(bi + 1);
     // ---- how many links: the list is sized before it is filled ----
@@ -2062,7 +2500,7 @@ void buildSurfaceLinks(foilcfd_sim* sim, std::size_t bi) {
 /// without a triangle is the list's (Body::linkMiss).
 void surfaceSnapshot(foilcfd_sim* sim, std::size_t bi, float* out, unsigned long long* miss) {
     Body& b = sim->bodies[bi];
-    if (!b.rotor) {
+    if (!moves(b)) {
         buildSurfaceLinks(sim, bi);
         const bool uwS = sim->moving, utS = sim->wallModel;
         cudaCheck(lib::launchLinkForces(sim->solver->latticeView(),
@@ -2075,11 +2513,18 @@ void surfaceSnapshot(foilcfd_sim* sim, std::size_t bi, float* out, unsigned long
         return;
     }
     lib::RigidMap back;
-    if (b.rotor && b.angle != 0.0) {
+    if (moves(b) && b.angle != 0.0) {
         const M3 r = axisAngle(b.axisT, -b.angle);
         for (int i = 0; i < 9; ++i) back.r[i] = static_cast<float>(r[i]);
     }
-    for (int k = 0; k < 3; ++k) back.pivot[k] = static_cast<float>(b.pointL[k]);
+    // A scheduled body's links belong to the cells cut at (angle, offsetL):
+    // back to the placed pose is v0 = p + R(-angle) (v - p - d), i.e. the
+    // pivot p + d and a shift of d (RigidMap: v' = pivot + R (v - pivot) - shift).
+    const V3 slide = b.scheduled ? b.offsetL : V3{0, 0, 0};
+    for (int k = 0; k < 3; ++k) {
+        back.pivot[k] = static_cast<float>(b.pointL[k] + slide[k]);
+        back.shift[k] = static_cast<float>(slide[k]);
+    }
     const bool uw = sim->moving, ut = sim->wallModel;
     cudaCheck(lib::launchSurfaceForces(sim->solver->latticeView(), sim->dOwner,
                                        uw ? sim->dUw[0] : nullptr, uw ? sim->dUw[1] : nullptr,
@@ -2392,6 +2837,10 @@ FOILCFD_API foilcfd_status foilcfd_set_rotor(foilcfd_sim* sim, std::int32_t body
         if (isModel(b))
             raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body)
                                                     + " is a rotor model: its axis and speed were given when it was added");
+        if (b.scheduled)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body)
+                                                    + " already follows a prescribed motion (foilcfd_set_body_motion); "
+                                                      "a body is a rotor or scheduled, not both");
         b.rotor = true;
         b.axisW = scale(a, 1.0 / n);
         b.pointW = v3(point_m);
@@ -2430,7 +2879,10 @@ FOILCFD_API foilcfd_status foilcfd_step(foilcfd_sim* sim, std::int64_t steps) {
             // and one slip field.
             const bool last = remaining == 1;
             if (hasRotors && sim->sinceRevox >= sim->revoxEvery && !last) {
-                revoxelize(sim);
+                // A schedule that holds still (a sweep's hold, a table's flat
+                // end, the wait before start_s) and no rotor: the cells are
+                // already where the schedule says, so the cut is skipped.
+                if (recutNeeded(sim)) revoxelize(sim);
                 sim->sinceRevox = 0;
             }
             // Wall speeds follow the startup ramp; refresh the field when
@@ -2467,8 +2919,13 @@ FOILCFD_API foilcfd_status foilcfd_step(foilcfd_sim* sim, std::int64_t steps) {
             if (sim->moving && sim->steps < rampEnd(sim)) k = std::min<std::int64_t>(k, 8);
             if (hasRotors) k = std::min<std::int64_t>(k, sim->revoxEvery - sim->sinceRevox);
             if (sim->wallModel) k = std::min<std::int64_t>(k, kWallModelEvery - sim->sinceWallModel);
+            // A scheduled body's wall speed is held over a batch: keep it short.
+            if (sim->scheduledCount > 0) k = std::min<std::int64_t>(k, kBodyMotionEvery);
             if (remaining > 1) k = std::min<std::int64_t>(k, remaining - 1); // the last runs alone
             k = std::max<std::int64_t>(k, 1);
+            // The schedule's speed and moment point at this batch's middle
+            // (after any full wall-velocity refresh above, which it refines).
+            applyScheduledMotion(sim, k);
             if (last) measurePre(sim);
             cudaCheck(sim->solver->stepN(static_cast<int>(k)), "solver step");
             if (hasRotors) {
@@ -2593,7 +3050,9 @@ FOILCFD_API foilcfd_status foilcfd_get_loads(foilcfd_sim* sim, std::int32_t body
             return;
         }
         const Body& b = bodyAt(sim, body);
-        slotLoads(sim, body, bodyRef(b), out);
+        // A scheduled body's moment point rides its motion: report where it is now.
+        const V3 ref = (b.scheduled && sim->built) ? scheduledRefWorld(b, simTimeAt(sim, sim->steps)) : bodyRef(b);
+        slotLoads(sim, body, ref, out);
     });
 }
 
@@ -3146,3 +3605,171 @@ FOILCFD_API foilcfd_status foilcfd_state_fingerprint(foilcfd_sim* sim, std::uint
 }
 
 } // extern "C"
+
+// ===========================================================================
+// Prescribed body motion (foilcfd_set_body_motion, foilcfd_get_body_motion).
+// The exported functions keep the C linkage of their header declarations.
+// ===========================================================================
+namespace {
+
+/// Largest |angle| a rotation channel takes [rad] (ten turns either way).
+constexpr double kMaxMotionAngleRad = 20.0 * 3.14159265358979323846;
+
+/// Largest |distance| a translation channel takes [m].
+constexpr double kMaxMotionDistanceM = 1.0e4;
+
+/// Largest time a channel table names, and the largest start_s [s].
+constexpr double kMaxMotionTimeS = 1.0e4;
+
+/**
+ * @brief Check one caller channel and copy it into a Channel.
+ * @param c     The caller's channel.
+ * @param what  Its name for the sentence ("rotation", "translation[1]").
+ * @param limit Largest |value| (|mean| + |amplitude| for a sine).
+ * @return The channel; raises FOILCFD_ERR_INVALID_ARGUMENT on anything out of range.
+ */
+Channel readChannel(const foilcfd_motion_channel& c, const std::string& what, double limit) {
+    Channel out;
+    if (c.kind == FOILCFD_CHANNEL_NONE) return out;
+    if (c.kind == FOILCFD_CHANNEL_SINE) {
+        // ---- a sinusoid: every number finite, the frequency positive ----
+        if (!std::isfinite(c.mean) || !std::isfinite(c.amplitude) || !std::isfinite(c.frequency_hz)
+            || !std::isfinite(c.phase_deg))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, what + ": every sine number must be finite");
+        if (!(c.frequency_hz > 0.0) || c.frequency_hz > 1.0e6)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, what + ": frequency_hz must be above 0 and at most 1e6");
+        if (std::fabs(c.mean) + std::fabs(c.amplitude) > limit)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, what + ": |mean| + |amplitude| is past " + fmtNum(limit));
+        out.kind = FOILCFD_CHANNEL_SINE;
+        out.mean = c.mean;
+        out.amp = c.amplitude;
+        out.omega = 2.0 * 3.14159265358979323846 * c.frequency_hz;
+        out.phase = c.phase_deg * 3.14159265358979323846 / 180.0;
+        return out;
+    }
+    if (c.kind != FOILCFD_CHANNEL_TABLE)
+        raise(FOILCFD_ERR_INVALID_ARGUMENT, what + ": kind must be 0 (none), 1 (sine) or 2 (table)");
+    // ---- a table: rows that exist, times that rise, values in range ----
+    if (!c.table || c.table_rows < 1 || c.table_rows > FOILCFD_MAX_CHANNEL_ROWS)
+        raise(FOILCFD_ERR_INVALID_ARGUMENT,
+              what + ": a table needs 1 to " + std::to_string(FOILCFD_MAX_CHANNEL_ROWS) + " rows [t_s, value]");
+    out.kind = FOILCFD_CHANNEL_TABLE;
+    out.t.reserve(static_cast<std::size_t>(c.table_rows));
+    out.v.reserve(static_cast<std::size_t>(c.table_rows));
+    for (int i = 0; i < c.table_rows; ++i) {
+        const double t = c.table[2 * i], v = c.table[2 * i + 1];
+        const std::string row = what + " row " + std::to_string(i);
+        if (!std::isfinite(t) || !std::isfinite(v)) raise(FOILCFD_ERR_INVALID_ARGUMENT, row + " is not two finite numbers");
+        if (t < 0.0 || t > kMaxMotionTimeS)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, row + ": the time must be 0 to " + fmtNum(kMaxMotionTimeS) + " s");
+        if (!out.t.empty() && !(t > out.t.back()))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, row + ": the times must strictly increase");
+        if (std::fabs(v) > limit) raise(FOILCFD_ERR_INVALID_ARGUMENT, row + ": |value| is past " + fmtNum(limit));
+        out.t.push_back(t);
+        out.v.push_back(v);
+    }
+    return out;
+}
+
+} // namespace
+
+FOILCFD_API foilcfd_status foilcfd_set_body_motion(foilcfd_sim* sim, std::int32_t body,
+                                                   const foilcfd_body_motion* motion) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        requireUnbuilt(sim, "setting a body's motion");
+        if (!motion) raise(FOILCFD_ERR_INVALID_ARGUMENT, "motion is NULL");
+        if (motion->struct_size != sizeof(foilcfd_body_motion))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "motion.struct_size is " + std::to_string(motion->struct_size)
+                                                    + "; this library takes " + std::to_string(sizeof(foilcfd_body_motion)));
+        Body& b = bodyAt(sim, body);
+        const std::string who = "body " + std::to_string(body) + " (" + b.name + ")";
+        if (isModel(b)) raise(FOILCFD_ERR_INVALID_ARGUMENT, who + " is a rotor model and has no geometry to move");
+        if (b.rotor) raise(FOILCFD_ERR_INVALID_ARGUMENT, who + " is a rotor; a body is a rotor or scheduled, not both");
+        // ---- every channel checked before anything is kept ----
+        Channel rot = readChannel(motion->rotation, who + " rotation", kMaxMotionAngleRad);
+        std::array<Channel, FOILCFD_MAX_TRANSLATION_CHANNELS> trans;
+        std::array<V3, FOILCFD_MAX_TRANSLATION_CHANNELS> dirs{};
+        bool any = rot.on();
+        for (int k = 0; k < FOILCFD_MAX_TRANSLATION_CHANNELS; ++k) {
+            const std::string w = who + " translation[" + std::to_string(k) + "]";
+            trans[static_cast<std::size_t>(k)] = readChannel(motion->translation[k], w, kMaxMotionDistanceM);
+            if (!trans[static_cast<std::size_t>(k)].on()) continue;
+            if (!finite3(motion->directions[k])) raise(FOILCFD_ERR_INVALID_ARGUMENT, w + ": its direction must be finite");
+            const V3 d = v3(motion->directions[k]);
+            const double n = norm(d);
+            if (!(n > 0.0)) raise(FOILCFD_ERR_INVALID_ARGUMENT, w + ": its direction is zero");
+            dirs[static_cast<std::size_t>(k)] = scale(d, 1.0 / n);
+            any = true;
+        }
+        if (!any) raise(FOILCFD_ERR_INVALID_ARGUMENT, who + ": the motion has no channel (every one is NONE)");
+        // ---- the hinge: an axis of some length when the body turns, a finite point ----
+        if (!finite3(motion->point_m)) raise(FOILCFD_ERR_INVALID_ARGUMENT, who + ": point_m must be finite");
+        V3 axis{1, 0, 0};
+        if (rot.on()) {
+            if (!finite3(motion->axis)) raise(FOILCFD_ERR_INVALID_ARGUMENT, who + ": axis must be finite");
+            const V3 a = v3(motion->axis);
+            const double n = norm(a);
+            if (!(n > 0.0)) raise(FOILCFD_ERR_INVALID_ARGUMENT, who + ": the rotation axis is zero");
+            axis = scale(a, 1.0 / n);
+        }
+        if (!std::isfinite(motion->start_s) || motion->start_s < 0.0 || motion->start_s > kMaxMotionTimeS)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, who + ": start_s must be 0 to " + fmtNum(kMaxMotionTimeS) + " s");
+        if (motion->revoxelize_every < 0)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, who + ": revoxelize_every must be 0 (automatic) or more");
+        // ---- keep it: a second call replaces the first ----
+        if (!b.scheduled) ++sim->scheduledCount;
+        b.scheduled = true;
+        b.rot = std::move(rot);
+        b.trans = std::move(trans);
+        b.dirW = dirs;
+        b.axisW = axis;
+        b.pointW = v3(motion->point_m);
+        b.startS = motion->start_s;
+        b.revoxRequested = motion->revoxelize_every;
+    });
+}
+
+FOILCFD_API foilcfd_status foilcfd_get_body_motion(foilcfd_sim* sim, std::int32_t body,
+                                                   foilcfd_body_motion_state* out) {
+    if (!sim) { g_threadError = "sim is NULL"; return FOILCFD_ERR_INVALID_ARGUMENT; }
+    return guarded(sim, [&] {
+        if (!out) raise(FOILCFD_ERR_INVALID_ARGUMENT, "out is NULL");
+        if (out->struct_size != sizeof(foilcfd_body_motion_state))
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "out.struct_size is " + std::to_string(out->struct_size)
+                                                    + "; this library serves " + std::to_string(sizeof(foilcfd_body_motion_state)));
+        const Body& b = bodyAt(sim, body);
+        if (!b.scheduled)
+            raise(FOILCFD_ERR_INVALID_ARGUMENT, "body " + std::to_string(body) + " has no prescribed motion");
+        std::memset(out, 0, sizeof(*out));
+        out->struct_size = sizeof(foilcfd_body_motion_state);
+        // ---- the schedule at the present step (step 0 before the build) ----
+        const double tNow = sim->built ? simTimeAt(sim, sim->steps) : 0.0;
+        const SchedulePose p = scheduleAt(b, tNow);
+        out->schedule_time_s = p.ts;
+        out->angle_rad = p.angle;
+        out->angular_velocity_rads = p.omega;
+        for (int k = 0; k < 3; ++k) {
+            out->offset_m[k] = p.offset[static_cast<std::size_t>(k)];
+            out->velocity_ms[k] = p.velocity[static_cast<std::size_t>(k)];
+        }
+        const V3 ref = scheduledRefWorld(b, tNow);
+        for (int k = 0; k < 3; ++k) out->moment_ref_m[k] = ref[static_cast<std::size_t>(k)];
+        if (!sim->built) return;
+        // ---- the pose the cells were cut at, in the world frame ----
+        out->cells_angle_rad = b.angle;
+        const V3 cutW = mulT(sim->R, scale(b.offsetL, sim->cfg.cell_size_m));
+        for (int k = 0; k < 3; ++k) out->cells_offset_m[k] = cutW[static_cast<std::size_t>(k)];
+        out->max_surface_speed_ms = b.maxSurfaceMs;
+        out->revoxelizations = b.revoxCount;
+        out->revoxelize_every = sim->revoxEvery;
+        // ---- the refill counter of this body's slot ----
+        if (sim->dRefillCount) {
+            unsigned long long n = 0;
+            cudaCheck(cudaMemcpyAsync(&n, sim->dRefillCount + body, sizeof n, cudaMemcpyDeviceToHost, sim->stream),
+                      "refill count readback");
+            cudaCheck(cudaStreamSynchronize(sim->stream), "refill count");
+            out->refilled_cells = static_cast<std::int64_t>(n);
+        }
+    });
+}

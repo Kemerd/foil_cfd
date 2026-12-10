@@ -281,6 +281,74 @@
  *  shaft_power_w = -torque_nm * omega (what the motor must deliver).
  *
  * ==========================================================================
+ *  Moving bodies: prescribed rigid motion (foilcfd_set_body_motion)
+ * ==========================================================================
+ *  Any STL body may follow a prescribed rigid motion instead of standing
+ *  still: an airfoil pitching about its quarter chord, a wing section
+ *  plunging, a control surface turning about its hinge line, a flapping or
+ *  oscillating part, a part sliding along a track. The motion has two parts,
+ *  each made of channels (foilcfd_motion_channel: a sinusoid
+ *  {mean, amplitude, frequency, phase} or a [t, value] table):
+ *    - a rotation theta(t) about a unit axis a through a hinge point p
+ *      (world frame, placed pose);
+ *    - a translation d(t) = sum_k e_k s_k(t), up to three channels s_k [m]
+ *      along their own unit directions e_k (world frame).
+ *  A point x of the placed body is at x(t) = p + d(t) + R(a, theta(t)) (x - p)
+ *  and its wall moves at u(x) = d'(t) + theta'(t) a x (x(t) - p - d(t)).
+ *
+ *  Method: the one the rotors use, generalized from a constant spin to any
+ *  rigid schedule.
+ *   - The wall is a stair-step of solid cells, re-voxelized every N steps
+ *     (ray parity over a sub-box that holds every pose of the schedule, plus
+ *     the surface pass for thin regions) at the pose of the middle of the N
+ *     steps the cells will stand for (time-centred: they lead the body for
+ *     half the period and lag it for the other half, so the mean error is
+ *     zero; cut at the present pose, the lag pushed the wall's own speed
+ *     against a wall behind the body and the lift grew with N,
+ *     docs/MOVING_BODIES.md). N is the step count in which the fastest
+ *     surface point travels half a cell, or the caller's own. A due cut is
+ *     skipped while the body stands where its cells already are.
+ *   - Every bounce-back link returns its population plus Ladd's moving-wall
+ *     term 6 w_q rho_w (c_q . u_w) (Ladd 1994), u_w the rigid velocity above
+ *     at the wetted surface of the solid cell it touches (re-evaluated every
+ *     few steps, between re-voxelizations too, so the wall's speed is
+ *     always the schedule's), and the momentum exchange that measures the
+ *     load is the Galilean-invariant form of Wen et al. (2014).
+ *   - Cells the body leaves are refilled with the equilibrium-plus-non-
+ *     equilibrium refill of Caiazzo (2008): f = f_eq(rho~, u_w) + f_neq of
+ *     the neighbouring fluid cell that lies furthest from the body along a
+ *     lattice link (the extrapolation direction c_ex), rho~ the mean density
+ *     of the cell's fluid neighbours and u_w the body's rigid velocity at the
+ *     cell (the boundary velocity, Lallemand & Luo 2003). Caiazzo shows the
+ *     equilibrium part alone leaves a first-order error at every refill;
+ *     the copied non-equilibrium part brings it to the interior scheme's.
+ *     Cells the body covers are emptied, as for a rotor.
+ *   - The schedule is followed exactly from t = 0 (sim time, steps * dt):
+ *     the startup ramp does not scale it. Give start_s to hold the body at
+ *     its start pose until the flow has settled (the schedule's clock starts
+ *     there; before it the body stands at the pose of start_s).
+ *   - The time step: the fastest surface speed over the schedule,
+ *     max |d'| + max |theta'| r_max (r_max the farthest vertex from the
+ *     hinge axis), joins the speeds the reference speed is the fastest of.
+ *   - The moment point of a moving body moves with it: the point the
+ *     caller gave (or the transform translation) carried by the body's
+ *     motion, so a pitching moment about the quarter chord stays about the
+ *     quarter chord while the section plunges.
+ *  Limits, stated plainly:
+ *   - The geometry is a stair-step, as everywhere in this library; between
+ *     re-voxelizations the cells lag the true pose by up to half a cell,
+ *     while u_w is exact. A motion much smaller than a cell (a 0.1-cell
+ *     flutter) is carried by u_w alone: the cells never change, the wall
+ *     speed does (the transpiration view of a small motion).
+ *   - Cells covered and uncovered at a re-voxelization exchange momentum
+ *     with the body that the momentum exchange does not count; it shows as
+ *     small spikes in the instantaneous load at the re-voxelization period.
+ *     Average over a cycle, or fit the loads at the motion's frequency.
+ *   - Surface loads (foilcfd_get_surface_forces) of a moving body are given
+ *     on its triangles in the placed pose, forces turned back with it.
+ *   - No mesh motion, no overset grid: a moving solid in a fixed grid.
+ *
+ * ==========================================================================
  *  Rotor models: actuator disk and actuator line (ABI 3)
  * ==========================================================================
  *  A rotor can also be a model instead of geometry: foilcfd_add_actuator_disk
@@ -1031,6 +1099,106 @@ FOILCFD_API foilcfd_status foilcfd_read_volume(foilcfd_sim* sim, int32_t block, 
  *        changes nothing. After the build.
  */
 FOILCFD_API foilcfd_status foilcfd_state_fingerprint(foilcfd_sim* sim, uint64_t* out);
+
+/* ------------------------------------------------------------------------ */
+/* Moving bodies: prescribed rigid motion (see "Moving bodies" above)       */
+/* ------------------------------------------------------------------------ */
+/*
+ * Added with ABI 3 kept: new structs and functions only, no existing struct
+ * or signature changed, so a host built against ABI 3 keeps working and one
+ * that wants motion checks for the symbols (foilcfd_set_body_motion).
+ */
+
+/** @brief What one motion channel is. */
+typedef enum foilcfd_channel_kind {
+    FOILCFD_CHANNEL_NONE  = 0, /**< Unused: the channel holds 0. */
+    FOILCFD_CHANNEL_SINE  = 1, /**< mean + amplitude sin(2 pi f t + phase). */
+    FOILCFD_CHANNEL_TABLE = 2  /**< [t, value] rows, piecewise linear, held
+                                    flat past either end. */
+} foilcfd_channel_kind;
+
+/** @brief Most rows a channel table holds. */
+#define FOILCFD_MAX_CHANNEL_ROWS 10000
+
+/** @brief Most translation channels a motion carries. */
+#define FOILCFD_MAX_TRANSLATION_CHANNELS 3
+
+/**
+ * @brief One channel of a prescribed motion: an angle [rad] for the
+ *        rotation, a distance [m] for a translation. Time t is the
+ *        schedule's own clock, sim time minus foilcfd_body_motion::start_s.
+ */
+typedef struct foilcfd_motion_channel {
+    int32_t       kind;         /**< foilcfd_channel_kind. */
+    double        mean;         /**< Sine: the value it oscillates about. */
+    double        amplitude;    /**< Sine: the half swing (any sign). */
+    double        frequency_hz; /**< Sine: > 0, at most 1e6. */
+    double        phase_deg;    /**< Sine: phase at t = 0 [deg]. */
+    const double* table;        /**< Table: table_rows rows of [t_s, value];
+                                     t from 0, strictly increasing, at most
+                                     1e4 s; copied at the call. */
+    int32_t       table_rows;   /**< Table: 1 .. FOILCFD_MAX_CHANNEL_ROWS. */
+} foilcfd_motion_channel;
+
+/** @brief A body's prescribed rigid motion (foilcfd_set_body_motion). */
+typedef struct foilcfd_body_motion {
+    uint32_t               struct_size;   /**< sizeof(foilcfd_body_motion). */
+    double                 axis[3];       /**< Rotation axis, world (any length > 0;
+                                               ignored when rotation is NONE). */
+    double                 point_m[3];    /**< Hinge point on the axis, world, in the
+                                               placed pose [m]. */
+    foilcfd_motion_channel rotation;      /**< theta(t) [rad], right-handed about axis. */
+    double                 directions[FOILCFD_MAX_TRANSLATION_CHANNELS][3];
+                                          /**< Unit direction of each translation
+                                               channel, world (any length > 0 for
+                                               a channel in use). */
+    foilcfd_motion_channel translation[FOILCFD_MAX_TRANSLATION_CHANNELS];
+                                          /**< s_k(t) [m] along directions[k]. */
+    double                 start_s;       /**< Sim time the schedule's clock starts
+                                               [s], >= 0; before it the body stands
+                                               at the schedule's t = 0 pose. */
+    int32_t                revoxelize_every; /**< Steps between re-voxelizations;
+                                               0 = automatic (the fastest surface
+                                               point travels half a cell). */
+} foilcfd_body_motion;
+
+/** @brief Where a moving body is and how it moves (foilcfd_get_body_motion). */
+typedef struct foilcfd_body_motion_state {
+    uint32_t struct_size;          /**< sizeof(foilcfd_body_motion_state); set by the caller. */
+    double   schedule_time_s;      /**< The schedule's clock at the present step [s]
+                                        (0 before start_s). */
+    double   angle_rad;            /**< theta at the present step [rad]. */
+    double   angular_velocity_rads;/**< theta' [rad/s]. */
+    double   offset_m[3];          /**< d at the present step, world [m]. */
+    double   velocity_ms[3];       /**< d', world [m/s]. */
+    double   cells_angle_rad;      /**< theta of the pose the cells were cut at. */
+    double   cells_offset_m[3];    /**< d of the pose the cells were cut at, world [m]. */
+    double   max_surface_speed_ms; /**< Fastest surface speed over the schedule
+                                        [m/s] (what the time step holds). */
+    double   moment_ref_m[3];      /**< The moment point at the present step, world [m]. */
+    int64_t  revoxelizations;      /**< Re-voxelizations so far. */
+    int64_t  refilled_cells;       /**< Cells the body has uncovered and refilled so far. */
+    int32_t  revoxelize_every;     /**< Steps between re-voxelizations in use. */
+    int32_t  reserved;             /**< 0. */
+} foilcfd_body_motion_state;
+
+/**
+ * @brief Give an STL body a prescribed rigid motion (before the first step;
+ *        see "Moving bodies"). Not with foilcfd_set_rotor on the same body
+ *        and not on a rotor model. The body is built at the schedule's
+ *        t = 0 pose. Refused: a channel out of range, an axis or a direction
+ *        of zero length, a table whose times do not rise, a motion that
+ *        never moves (every channel NONE).
+ */
+FOILCFD_API foilcfd_status foilcfd_set_body_motion(foilcfd_sim* sim, int32_t body,
+                                                   const foilcfd_body_motion* motion);
+
+/**
+ * @brief The present pose and speed of a moving body (after the build; also
+ *        before it, with the build-time fields zero). struct_size must be set.
+ */
+FOILCFD_API foilcfd_status foilcfd_get_body_motion(foilcfd_sim* sim, int32_t body,
+                                                   foilcfd_body_motion_state* out);
 
 #ifdef __cplusplus
 } /* extern "C" */

@@ -327,6 +327,17 @@ with an exact triangle-box overlap test on the GPU. Bodies with no thin region k
 the cells they had; the result says per body which rule built it (`voxel_rule`), and the
 header's "Geometry" section says what the thicker-than-drawn walls do to the loads.
 
+Any body can also move on a prescribed schedule: pitch about a hinge, plunge, flap, turn a
+control surface, slide, each motion a sine or a table, with the wall's exact speed on every
+link and the cells it uncovers refilled at the boundary velocity plus a neighbour's
+non-equilibrium part (Caiazzo 2008). The moment point rides the body, the history carries the
+pose, and an alpha sweep makes a polar in one run. Measured against Theodorsen's lift for a
+plunging and a pitching thin section (the pitch's amplitude within 6 %, the plunge's phase
+within 6 degrees; the plunge's amplitude 23 % over and the pitch's phase 11.5 degrees behind,
+outside their tolerances) and against the NACA 0012 dynamic stall of McAlister et al. (1978),
+a qualitative match: [docs/MOVING_BODIES.md](docs/MOVING_BODIES.md),
+[notes/MOVING_BODIES_VALIDATION.md](notes/MOVING_BODIES_VALIDATION.md).
+
 A rotor doesn't have to be geometry. An actuator disk (a radial table of thrust and torque)
 or an actuator line (blades, sections, a polar, Viterna past stall, an optional Shen tip
 factor) puts its load into the air as a body force, through the exact difference method on

@@ -356,9 +356,12 @@ void testRefusals(const std::string& runner, const fs::path& dir) {
     };
     const Bad bad[] = {
         {"times", R"("motion": { "speed_ms": [[0, 5], [0.05, 8], [0.04, 9]] },)", "strictly increase"},
-        {"start", R"("bodies": [ { "stl": "box.stl", "scale": 0.05, "translation_m": [0.3, 0.1, 0.1],
-                      "motion": { "rotation_deg": [[0, 2], [0.05, 8]], "axis": [0, 0, 1], "point_m": [0.3, 0.1, 0.1] } } ],)",
-         "start at 0"},
+        {"motion_empty", R"("bodies": [ { "stl": "box.stl", "scale": 0.05, "translation_m": [0.3, 0.1, 0.1],
+                      "motion": { "axis": [0, 0, 1], "point_m": [0.3, 0.1, 0.1] } } ],)",
+         "rotation_deg, translation or both"},
+        {"motion_sine", R"("bodies": [ { "stl": "box.stl", "scale": 0.05, "translation_m": [0.3, 0.1, 0.1],
+                      "motion": { "translation": [ { "direction": [0, 1, 0], "m": { "amplitude": 0.01 } } ] } } ],)",
+         "frequency_hz"},
         {"wall", R"("wall_model": "yes",)", "wall_model"},
         {"speed", R"("motion": { "speed_ms": [[0, 5], [0.05, -1]] },)", "speed_ms"},
         {"model_stl", R"("bodies": [ { "rotor_model": "disk", "stl": "box.stl",

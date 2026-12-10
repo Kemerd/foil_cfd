@@ -273,6 +273,46 @@ __global__ void stampOwnerKernel(const std::uint8_t* __restrict__ sub, CellBox b
 // side instead. A solid cell with no fluid neighbour is never read; it gets
 // its centre's velocity so the field stays defined.
 // ===========================================================================
+/// @brief The rigid wall velocity of one SOLID cell (x, y, z) of an owner
+/// with motion @p m: u = v + omega x r at the mean of the cell's wetted link
+/// midpoints (see the block comment above), times @p ramp unless the owner
+/// runs on a prescribed schedule (OwnerMotion::unramped). Shared by the full
+/// field build and the per-box refresh of the moving bodies, so both write
+/// the same number for the same cell.
+__device__ __forceinline__ void solidWallVelocity(const std::uint8_t* __restrict__ flags,
+                                                  int x, int y, int z, const GridDims& dims,
+                                                  bool periodicZ, const OwnerMotion& m,
+                                                  float ramp, float& vx, float& vy,
+                                                  float& vz) {
+    // ---- mean offset of the wetted link midpoints from the cell centre ----
+    float ox = 0.0f, oy = 0.0f, oz = 0.0f;
+    int wet = 0;
+#pragma unroll
+    for (int q = 1; q < kQ; ++q) {
+        const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
+                                      dims.nx, dims.ny, dims.nz, periodicZ);
+        if (n < 0 || flags[n] != kFluid) continue;
+        ox += 0.5f * c_cx[q];
+        oy += 0.5f * c_cy[q];
+        oz += 0.5f * c_cz[q];
+        ++wet;
+    }
+    if (wet > 0) {
+        const float inv = 1.0f / static_cast<float>(wet);
+        ox *= inv; oy *= inv; oz *= inv;
+    }
+    // ---- surface point in lattice coordinates (cell centres at +0.5),
+    //      relative to the owner's rotation axis point ----
+    const float rx = x + 0.5f + ox - m.point[0];
+    const float ry = y + 0.5f + oy - m.point[1];
+    const float rz = z + 0.5f + oz - m.point[2];
+    // ---- u = v + omega x r; a scheduled body is never scaled by the ramp ----
+    const float s = (m.unramped != 0.0f) ? 1.0f : ramp;
+    vx = s * (m.vel[0] + m.omega[1] * rz - m.omega[2] * ry);
+    vy = s * (m.vel[1] + m.omega[2] * rx - m.omega[0] * rz);
+    vz = s * (m.vel[2] + m.omega[0] * ry - m.omega[1] * rx);
+}
+
 __global__ void wallVelocityKernel(const std::uint8_t* __restrict__ flags,
                                    const std::uint8_t* __restrict__ ownerMap,
                                    const OwnerMotion* __restrict__ motions,
@@ -295,39 +335,179 @@ __global__ void wallVelocityKernel(const std::uint8_t* __restrict__ flags,
         const long long rem = cell - static_cast<long long>(z) * nxny;
         const int y = static_cast<int>(rem / dims.nx);
         const int x = static_cast<int>(rem - static_cast<long long>(y) * dims.nx);
-        // Mean offset of the wetted link midpoints from the cell centre.
-        float ox = 0.0f, oy = 0.0f, oz = 0.0f;
-        int wet = 0;
-#pragma unroll
-        for (int q = 1; q < kQ; ++q) {
-            const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
-                                          dims.nx, dims.ny, dims.nz, periodicZ);
-            if (n < 0 || flags[n] != kFluid) continue;
-            ox += 0.5f * c_cx[q];
-            oy += 0.5f * c_cy[q];
-            oz += 0.5f * c_cz[q];
-            ++wet;
-        }
-        if (wet > 0) {
-            const float inv = 1.0f / static_cast<float>(wet);
-            ox *= inv; oy *= inv; oz *= inv;
-        }
-        const OwnerMotion& m = motions[slot];
-        // Surface point in lattice coordinates (cell centres at +0.5),
-        // relative to the owner's rotation axis point.
-        const float rx = x + 0.5f + ox - m.point[0];
-        const float ry = y + 0.5f + oy - m.point[1];
-        const float rz = z + 0.5f + oz - m.point[2];
-        // u = v + omega x r, scaled by the startup ramp.
-        vx = ramp * (m.vel[0] + m.omega[1] * rz - m.omega[2] * ry);
-        vy = ramp * (m.vel[1] + m.omega[2] * rx - m.omega[0] * rz);
-        vz = ramp * (m.vel[2] + m.omega[0] * ry - m.omega[1] * rx);
+        solidWallVelocity(flags, x, y, z, dims, periodicZ, motions[slot], ramp, vx, vy, vz);
     }
     // Every cell is written (zero where no moving wall) so a re-voxelized
     // rotor never leaves a stale velocity behind on a cell it left.
     uwx[cell] = __half_as_ushort(__float2half_rn(vx));
     uwy[cell] = __half_as_ushort(__float2half_rn(vy));
     uwz[cell] = __half_as_ushort(__float2half_rn(vz));
+}
+
+// ===========================================================================
+// Per-box wall velocity refresh of the scheduled bodies. Between two
+// re-voxelizations a scheduled body's cells stand still while its speed
+// follows the schedule, so only its own solid cells need their velocity
+// again: one thread per cell of the body's box, a write only where the
+// cell is a solid of a refreshed owner. The fluid cells' slip (the wall
+// model's) and every other wall are left exactly as they were.
+// ===========================================================================
+__global__ void wallVelocityBoxKernel(const std::uint8_t* __restrict__ flags,
+                                      const std::uint8_t* __restrict__ ownerMap,
+                                      const OwnerMotion* __restrict__ motions,
+                                      unsigned long long slotMask, float ramp, CellBox box,
+                                      GridDims dims, bool periodicZ,
+                                      std::uint16_t* __restrict__ uwx,
+                                      std::uint16_t* __restrict__ uwy,
+                                      std::uint16_t* __restrict__ uwz,
+                                      std::uint16_t* __restrict__ utx,
+                                      std::uint16_t* __restrict__ uty,
+                                      std::uint16_t* __restrict__ utz) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= box.cells()) return;
+    // ---- box coordinates -> grid coordinates ----
+    const int sx = box.nx(), sy = box.ny();
+    const int lz = static_cast<int>(i / (static_cast<long long>(sx) * sy));
+    const long long rem = i - static_cast<long long>(lz) * sx * sy;
+    const int ly = static_cast<int>(rem / sx);
+    const int lx = static_cast<int>(rem - static_cast<long long>(ly) * sx);
+    const int x = box.x0 + lx, y = box.y0 + ly, z = box.z0 + lz;
+    if (x < 0 || x >= dims.nx || y < 0 || y >= dims.ny || z < 0 || z >= dims.nz) return;
+    const long long cell = static_cast<long long>(x)
+                         + static_cast<long long>(dims.nx) * (y + static_cast<long long>(dims.ny) * z);
+    if (flags[cell] != kSolid) return;
+    const int slot = slotOf(ownerMap[cell]);
+    // ---- only the owners asked for (a body slot, never the ground) ----
+    if (slot < 0 || slot >= kMaxBodies || !((slotMask >> slot) & 1ULL)) return;
+    float vx = 0.0f, vy = 0.0f, vz = 0.0f;
+    solidWallVelocity(flags, x, y, z, dims, periodicZ, motions[slot], ramp, vx, vy, vz);
+    const std::uint16_t hx = __half_as_ushort(__float2half_rn(vx));
+    const std::uint16_t hy = __half_as_ushort(__float2half_rn(vy));
+    const std::uint16_t hz = __half_as_ushort(__float2half_rn(vz));
+    uwx[cell] = hx; uwy[cell] = hy; uwz[cell] = hz;
+    // ---- with the wall model, the solid cells of the field the step reads
+    //      carry the walls' own velocity too (WallSlipView) ----
+    if (utx && uty && utz) { utx[cell] = hx; uty[cell] = hy; utz[cell] = hz; }
+}
+
+// ===========================================================================
+// Equilibrium + non-equilibrium refill of the cells a moving body uncovers
+// (Caiazzo 2008, eq. 26). One thread per cell of the body's box; nearly all
+// return at once (only the one-cell layer the body just left does work).
+// The solver's own refill (launchApplyFlagEdits) has already put the
+// averaged neighbour equilibrium there; this replaces it with the boundary
+// velocity's equilibrium plus a neighbour's non-equilibrium part, which keeps
+// the refilled node's stress instead of resetting it to zero at every
+// re-voxelization.
+// ===========================================================================
+
+/// @brief D3Q19 equilibrium, the same polynomial as the solver's
+/// (lbm_core.cu equilibrium19): w rho (1 + 3 c.u + 4.5 (c.u)^2 - 1.5 u.u).
+__device__ __forceinline__ void feq19(float rho, float ux, float uy, float uz, float out[kQ]) {
+    const float usq = 1.5f * (ux * ux + uy * uy + uz * uz);
+#pragma unroll
+    for (int q = 0; q < kQ; ++q) {
+        const float cu = 3.0f * (c_cx[q] * ux + c_cy[q] * uy + c_cz[q] * uz);
+        out[q] = c_w[q] * rho * (1.0f + cu + 0.5f * cu * cu - usq);
+    }
+}
+
+__global__ void refillUncoveredKernel(FPop* __restrict__ f, long long ncellsPad,
+                                      const std::uint8_t* __restrict__ flags,
+                                      const std::uint8_t* __restrict__ prevOwner,
+                                      const std::uint8_t* __restrict__ ownerMap,
+                                      CellBox box, std::uint8_t owner, OwnerMotion m,
+                                      GridDims dims, bool periodicZ,
+                                      unsigned long long* __restrict__ count) {
+    const long long i = static_cast<long long>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (i >= box.cells()) return;
+    const int sx = box.nx(), sy = box.ny();
+    const int lz = static_cast<int>(i / (static_cast<long long>(sx) * sy));
+    const long long rem = i - static_cast<long long>(lz) * sx * sy;
+    const int ly = static_cast<int>(rem / sx);
+    const int lx = static_cast<int>(rem - static_cast<long long>(ly) * sx);
+    const int x = box.x0 + lx, y = box.y0 + ly, z = box.z0 + lz;
+    if (x < 0 || x >= dims.nx || y < 0 || y >= dims.ny || z < 0 || z >= dims.nz) return;
+    const long long cell = static_cast<long long>(x)
+                         + static_cast<long long>(dims.nx) * (y + static_cast<long long>(dims.ny) * z);
+    // ---- only a cell this owner held before the swap and that is fluid now ----
+    if (prevOwner[cell] != owner || flags[cell] != kFluid) return;
+    const long long nxny = static_cast<long long>(dims.nx) * dims.ny;
+
+    // ---- the neighbours: the walls' side (s, toward the solid cells), the
+    //      density of those that were fluid before the swap, and the
+    //      extrapolation link c_ex furthest from the walls ----
+    float sxw = 0.0f, syw = 0.0f, szw = 0.0f;
+    float rhoSum = 0.0f;
+    int   oldFluid = 0;
+    // Each old-fluid neighbour's index and its link, for the c_ex choice.
+    long long nbr[kQ];
+    int       nbrQ[kQ];
+    for (int q = 1; q < kQ; ++q) {
+        const long long n = cellIndex(x + c_cx[q], y + c_cy[q], z + c_cz[q],
+                                      dims.nx, dims.ny, dims.nz, periodicZ);
+        if (n < 0) continue;
+        const std::uint8_t fl = flags[n];
+        if (fl == kSolid) {
+            sxw += c_cx[q]; syw += c_cy[q]; szw += c_cz[q];
+            continue;
+        }
+        // Plain fluid now AND before: no owner then (a solid always has one),
+        // so a cell another body uncovered in the same swap is passed over.
+        if (fl != kFluid || prevOwner[n] != 0) continue;
+        float r = 0.0f;
+#pragma unroll
+        for (int p = 0; p < kQ; ++p) r += load_f(f, static_cast<long long>(p) * ncellsPad + n + nxny);
+        rhoSum += r;
+        nbr[oldFluid] = n;
+        nbrQ[oldFluid] = q;
+        ++oldFluid;
+    }
+    if (oldFluid == 0) return; // enclosed: the solver's own refill stands
+
+    // ---- c_ex: the old-fluid link most opposite the walls (normalized, so a
+    //      diagonal link does not win on its length alone); with no wall in
+    //      reach (s = 0) the first such neighbour ----
+    int best = 0;
+    float bestScore = -3.4e38f;
+    for (int k = 0; k < oldFluid; ++k) {
+        const int q = nbrQ[k];
+        const float len = (q <= 6) ? 1.0f : 1.41421356f;
+        const float score = -(c_cx[q] * sxw + c_cy[q] * syw + c_cz[q] * szw) / len;
+        if (score > bestScore) { bestScore = score; best = k; }
+    }
+    const long long ne = nbr[best];
+
+    // ---- the extrapolation neighbour's moments and its non-equilibrium part ----
+    float fn[kQ];
+    float rn = 0.0f, jx = 0.0f, jy = 0.0f, jz = 0.0f;
+#pragma unroll
+    for (int p = 0; p < kQ; ++p) {
+        fn[p] = load_f(f, static_cast<long long>(p) * ncellsPad + ne + nxny);
+        rn += fn[p];
+        jx += c_cx[p] * fn[p]; jy += c_cy[p] * fn[p]; jz += c_cz[p] * fn[p];
+    }
+    rn = fmaxf(rn, 0.05f);
+    float feqN[kQ];
+    feq19(rn, jx / rn, jy / rn, jz / rn, feqN);
+
+    // ---- the boundary velocity at the cell centre: the body's rigid motion ----
+    const float rx = x + 0.5f - m.point[0];
+    const float ry = y + 0.5f - m.point[1];
+    const float rz = z + 0.5f - m.point[2];
+    const float ubx = m.vel[0] + m.omega[1] * rz - m.omega[2] * ry;
+    const float uby = m.vel[1] + m.omega[2] * rx - m.omega[0] * rz;
+    const float ubz = m.vel[2] + m.omega[0] * ry - m.omega[1] * rx;
+    const float rhoT = fmaxf(rhoSum / static_cast<float>(oldFluid), 0.05f);
+    float feqB[kQ];
+    feq19(rhoT, ubx, uby, ubz, feqB);
+
+    // ---- f = f_eq(rho~, u_B) + f_neq(x + c_ex), into the buffer the next pull reads ----
+    const long long pc = cell + nxny;
+#pragma unroll
+    for (int p = 0; p < kQ; ++p)
+        store_f(f, static_cast<long long>(p) * ncellsPad + pc, feqB[p] + (fn[p] - feqN[p]));
+    atomicAdd(count, 1ULL);
 }
 
 // ===========================================================================
@@ -495,9 +675,11 @@ __global__ void mapSurfaceLinksKernel(const std::uint8_t* __restrict__ flagsPad,
         const float my = y + 0.5f + 0.5f * c_cy[q] - back.pivot[1];
         const float mz = z + 0.5f + 0.5f * c_cz[q] - back.pivot[2];
         const float* r = back.r;
-        const float bx = back.pivot[0] + r[0] * mx + r[1] * my + r[2] * mz;
-        const float by = back.pivot[1] + r[3] * mx + r[4] * my + r[5] * mz;
-        const float bz = back.pivot[2] + r[6] * mx + r[7] * my + r[8] * mz;
+        // The shift (zero for a still body and a rotor) takes a scheduled
+        // body's slide d back out: v' = pivot + R (v - pivot) - shift.
+        const float bx = back.pivot[0] + r[0] * mx + r[1] * my + r[2] * mz - back.shift[0];
+        const float by = back.pivot[1] + r[3] * mx + r[4] * my + r[5] * mz - back.shift[1];
+        const float bz = back.pivot[2] + r[6] * mx + r[7] * my + r[8] * mz - back.shift[2];
         const int best = nearestTriangle(g, bx, by, bz);
         if (best < 0) atomicAdd(&counters[1], 1ULL);
         // A slot of its own for every link; the order is the threads' and
@@ -593,9 +775,11 @@ __global__ void surfaceForcesKernel(const FPop* __restrict__ f,
         const float my = y + 0.5f + 0.5f * c_cy[q] - back.pivot[1];
         const float mz = z + 0.5f + 0.5f * c_cz[q] - back.pivot[2];
         const float* r = back.r;
-        const float bx = back.pivot[0] + r[0] * mx + r[1] * my + r[2] * mz;
-        const float by = back.pivot[1] + r[3] * mx + r[4] * my + r[5] * mz;
-        const float bz = back.pivot[2] + r[6] * mx + r[7] * my + r[8] * mz;
+        // The shift (zero for a still body and a rotor) takes a scheduled
+        // body's slide d back out: v' = pivot + R (v - pivot) - shift.
+        const float bx = back.pivot[0] + r[0] * mx + r[1] * my + r[2] * mz - back.shift[0];
+        const float by = back.pivot[1] + r[3] * mx + r[4] * my + r[5] * mz - back.shift[1];
+        const float bz = back.pivot[2] + r[6] * mx + r[7] * my + r[8] * mz - back.shift[2];
         const float fx = r[0] * px + r[1] * py + r[2] * pz;
         const float fy = r[3] * px + r[4] * py + r[5] * pz;
         const float fz = r[6] * px + r[7] * py + r[8] * pz;
@@ -970,6 +1154,41 @@ cudaError_t launchWallVelocity(const std::uint8_t* flags,
         return cudaErrorInvalidValue;
     wallVelocityKernel<<<blocksFor(dims.cellCount()), kBlock, 0, stream>>>(
         flags, ownerMap, motions, rampFactor, dims, periodicZ, uwx, uwy, uwz);
+    return cudaGetLastError();
+}
+
+cudaError_t launchWallVelocityBox(const std::uint8_t* flags,
+                                  const std::uint8_t* ownerMap,
+                                  const OwnerMotion* motions, std::uint64_t slotMask,
+                                  float rampFactor, CellBox box, GridDims dims,
+                                  bool periodicZ, std::uint16_t* uwx,
+                                  std::uint16_t* uwy, std::uint16_t* uwz,
+                                  std::uint16_t* utx, std::uint16_t* uty,
+                                  std::uint16_t* utz, cudaStream_t stream) {
+    // ---- defensive: every pointer the kernel writes or reads must exist;
+    //      an empty box or no owner is no work, not an error ----
+    if (!flags || !ownerMap || !motions || !uwx || !uwy || !uwz || dims.cellCount() <= 0)
+        return cudaErrorInvalidValue;
+    if (!box.valid() || slotMask == 0) return cudaSuccess;
+    wallVelocityBoxKernel<<<blocksFor(box.cells()), kBlock, 0, stream>>>(
+        flags, ownerMap, motions, static_cast<unsigned long long>(slotMask), rampFactor, box, dims,
+        periodicZ, uwx, uwy, uwz, utx, uty, utz);
+    return cudaGetLastError();
+}
+
+cudaError_t launchRefillUncovered(DeviceLatticeView lattice, const std::uint8_t* flags,
+                                  const std::uint8_t* prevOwner,
+                                  const std::uint8_t* ownerMap, CellBox box,
+                                  std::uint8_t owner, OwnerMotion motion, bool periodicZ,
+                                  unsigned long long* count, cudaStream_t stream) {
+    // ---- defensive: the owner must be a body (never 0, never the ground) ----
+    if (!lattice.f || !flags || !prevOwner || !ownerMap || !count || lattice.dims.cellCount() <= 0)
+        return cudaErrorInvalidValue;
+    if (owner == 0 || owner == kOwnerGround) return cudaErrorInvalidValue;
+    if (!box.valid()) return cudaSuccess;
+    refillUncoveredKernel<<<blocksFor(box.cells()), kBlock, 0, stream>>>(
+        lattice.f, lattice.dims.paddedCellCount(), flags, prevOwner, ownerMap, box, owner, motion,
+        lattice.dims, periodicZ, count);
     return cudaGetLastError();
 }
 
